@@ -1,0 +1,410 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#f5f0e2">
+  <title>琴风抄谱屋 · SheetSage2 + YuE2 编配台</title>
+  <link rel="icon" href="/mark.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="/style.css">
+</head>
+<body>
+  <div class="sky-decor" aria-hidden="true">
+    <span class="cloud c1"></span>
+    <span class="cloud c2"></span>
+    <span class="cloud c3"></span>
+  </div>
+
+  <header>
+    <div class="wrap bar">
+      <a class="brand" href="/" aria-label="琴风抄谱屋">
+        <img src="/mark.svg" alt="" width="36" height="36">
+        <div class="brand-text">
+          <b>琴风抄谱屋</b>
+          <span>SheetSage2 扒谱 · 符号钢琴 · YuE2 编排</span>
+        </div>
+      </a>
+
+      <nav class="page-tabs" aria-label="工作流分区">
+        <button type="button" data-jump="secImport" class="active"><em>1</em>导入与扒谱</button>
+        <button type="button" data-jump="secArrange"><em>2</em>钢琴编配与试听</button>
+        <button type="button" data-jump="secYue2"><em>3</em>YuE2 渲染与导出</button>
+      </nav>
+
+      <div class="top-actions">
+        <button id="engineToggleBtn" class="pill-btn" type="button">
+          <span id="engineDot" class="dot"></span>
+          <span id="engineSummaryText">检测模型编排...</span>
+        </button>
+      </div>
+    </div>
+  </header>
+
+  <!-- 展开式模型编排与 Windows 5070 Ti 配置抽屉 -->
+  <section id="engineDrawer" class="wrap hidden" aria-label="模型编排与硬件设置">
+    <div class="card drawer-card">
+      <div class="panel-bar">
+        <div>
+          <h2>模型编排与本机路径配置（SheetSage2 + YuE2）</h2>
+          <p class="hint">修改后自动持久化到 <code>data/runtime_config.json</code>，也支持通过项目根目录 <code>.env</code> 预设。RTX 5070 Ti 16GB 建议保持开启「阶段间自动释放显存」。</p>
+        </div>
+        <div class="btn-row">
+          <button id="unloadEngineBtn" class="pill-btn ghost" type="button">释放常驻显存</button>
+          <button id="refreshEngineBtn" class="pill-btn" type="button">刷新状态</button>
+          <button id="closeDrawerBtn" class="pill-btn ghost" type="button">收起</button>
+        </div>
+      </div>
+
+      <div class="drawer-grid">
+        <div class="sub-card">
+          <h3>Stage 1 · SheetSage2 扒谱引擎</h3>
+          <ul class="meta-list" id="engineDetailList"></ul>
+          <div class="form-grid-2 mt">
+            <label class="field">
+              <span>模型 ID 或本地目录</span>
+              <input id="cfgSs2Path" type="text" placeholder="m-a-p/SheetSage2 或 D:\Models\SheetSage2">
+            </label>
+            <label class="field">
+              <span>推理设备 / 精度</span>
+              <div class="inline-pair">
+                <select id="cfgSs2Device">
+                  <option value="auto">自动 (CUDA→MPS→CPU)</option>
+                  <option value="cuda">CUDA GPU</option>
+                  <option value="mps">Apple MPS</option>
+                  <option value="cpu">CPU</option>
+                </select>
+                <select id="cfgSs2Dtype">
+                  <option value="auto">自动 (CUDA bf16)</option>
+                  <option value="bf16">bf16</option>
+                  <option value="fp16">fp16</option>
+                  <option value="fp32">fp32</option>
+                </select>
+              </div>
+            </label>
+          </div>
+          <label class="checkbox-row mt">
+            <input id="cfgAutoUnload" type="checkbox" checked>
+            <span>阶段间显存接力：启动 YuE2 前自动卸载 SheetSage2 并清理 CUDA 显存（16GB 显存必开）</span>
+          </label>
+          <div class="btn-row mt">
+            <button id="installEngineBtn" class="secondary accent-btn" type="button">安装并预下载 SheetSage2</button>
+          </div>
+          <pre id="engineLogs" class="log-box hidden"></pre>
+        </div>
+
+        <div class="sub-card">
+          <h3>Stage 2 · 本地 YuE2 风格转绘接入</h3>
+          <p class="hint" id="yue2StatusLine">正在检测 YuE2 后端配置...</p>
+          <div class="form-grid-2">
+            <label class="field">
+              <span>YuE2 接入方式</span>
+              <select id="cfgYue2Backend">
+                <option value="cli_command">独立 Python 环境命令（推荐，零依赖冲突）</option>
+                <option value="python_api">同进程 Python API (import yue2)</option>
+                <option value="http_api">转发至本地 YuE2 HTTP 服务</option>
+              </select>
+            </label>
+            <label class="field">
+              <span>YuE2 模型 ID / 目录</span>
+              <input id="cfgYue2Model" type="text" placeholder="m-a-p/YuE2-3B">
+            </label>
+            <label class="field">
+              <span>YuE2 Python 路径 (cli_command)</span>
+              <input id="cfgYue2Python" type="text" placeholder="D:\AI\YuE2\.venv\Scripts\python.exe">
+            </label>
+            <label class="field">
+              <span>YuE2 工作目录 / 源码目录</span>
+              <input id="cfgYue2Workdir" type="text" placeholder="D:\AI\YuE2">
+            </label>
+          </div>
+          <label class="field mt">
+            <span>命令模板（cli_command）或 HTTP 接口地址（http_api）</span>
+            <input id="cfgYue2CmdOrUrl" type="text" placeholder='"{python}" "{bridge_script}" --model "{model_path}" ...'>
+          </label>
+          <div class="btn-row mt">
+            <button id="saveConfigBtn" class="primary" type="button">保存模型编排配置</button>
+          </div>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <main class="wrap workspace">
+    <!-- 左侧：导入音频/曲谱、示例曲库、曲谱信息 -->
+    <aside class="sidebar" id="secImport">
+      <section class="card">
+        <div class="card-head">
+          <span class="step-num">1</span>
+          <h2>导入音频或任意曲谱</h2>
+        </div>
+        <form id="uploadForm" class="upload-form">
+          <label class="dropzone" id="dropzone">
+            <input id="fileInput" type="file" accept=".mp3,.wav,.flac,.m4a,.ogg,.aac,.mp4,.webm,.mid,.midi,.abc,.txt">
+            <span class="drop-icon" aria-hidden="true">♫</span>
+            <span class="drop-title" id="dropTitle">拖入或选择歌曲音频 / MIDI / ABC</span>
+            <span class="drop-sub">支持 .mp3 .wav .flac .m4a .mid .abc（上限 64 MB）</span>
+          </label>
+
+          <div class="field mt">
+            <span>音频扒谱引擎</span>
+            <select id="engineSelect">
+              <option value="auto">自动（优先 SheetSage2，未装时回退本地 DSP）</option>
+              <option value="sheetsage2">强制 SheetSage2 官方模型</option>
+              <option value="dsp">本地 FFmpeg + DSP 快速预检</option>
+            </select>
+          </div>
+
+          <label class="checkbox-row">
+            <input id="melodyOnlyCheck" type="checkbox">
+            <span>仅保留旋律并重新推导和弦（方便大跨度改风格）</span>
+          </label>
+
+          <button id="uploadBtn" class="primary full" type="submit">开始扒谱并进入编配</button>
+        </form>
+      </section>
+
+      <section class="card">
+        <div class="card-head">
+          <span class="step-num soft">★</span>
+          <h2>田园示例曲库</h2>
+        </div>
+        <p class="hint">点选即可测试前奏/主副歌切片、6 种符号钢琴风格切换与导出流程。</p>
+        <div id="demoList" class="demo-list"></div>
+      </section>
+
+      <section class="card">
+        <div class="card-head">
+          <span class="step-num soft">i</span>
+          <h2>曲谱结构摘要</h2>
+        </div>
+        <div class="stats-grid">
+          <div class="stat"><span class="k">调性变化</span><strong id="statKey">-</strong></div>
+          <div class="stat"><span class="k">拍号</span><strong id="statMeter">-</strong></div>
+          <div class="stat"><span class="k">编配曲速</span><strong id="statBpm">-</strong></div>
+          <div class="stat"><span class="k">全曲小节</span><strong id="statBars">-</strong></div>
+        </div>
+        <div class="meta-pill-box" id="statEngine">等待载入曲谱</div>
+        <div id="warningBox" class="warning-box hidden"></div>
+      </section>
+    </aside>
+
+    <!-- 右侧主画布：风格切换、段落裁切、暖纸钢琴卷帘、YuE2 渲染与导出 -->
+    <section class="stage">
+      <div class="card" id="secArrange">
+        <div class="panel-bar">
+          <div class="card-head tight">
+            <span class="step-num">2</span>
+            <h2>选择符号钢琴 / 伴奏风格</h2>
+          </div>
+          <span class="meta-badge" id="arrangeSummaryBadge">准备就绪</span>
+        </div>
+
+        <div id="styleGrid" class="style-grid"></div>
+
+        <div class="divider"></div>
+
+        <div class="section-chips-wrap">
+          <span class="field-label">曲式段落快选：</span>
+          <div id="sectionChips" class="chips"></div>
+        </div>
+
+        <div class="param-grid">
+          <label class="field">
+            <span>旋律轨来源</span>
+            <select id="melodySourceSelect">
+              <option value="auto">智能合并（人声 + 无词段器乐）</option>
+              <option value="vocal">仅人声主旋律</option>
+              <option value="instrumental">仅器乐旋律</option>
+            </select>
+          </label>
+          <label class="field">
+            <span>起始小节</span>
+            <input id="startBarInput" type="number" min="1" value="1">
+          </label>
+          <label class="field">
+            <span>结束小节</span>
+            <input id="endBarInput" type="number" min="1" value="16">
+          </label>
+          <label class="field">
+            <span>移调设置</span>
+            <select id="transposeSelect">
+              <option value="0">保持原调 (0)</option>
+              <option value="auto_white">自动转白键调（最少黑键）</option>
+              <option value="-5">-5 半音</option>
+              <option value="-4">-4 半音</option>
+              <option value="-3">-3 半音</option>
+              <option value="-2">-2 半音</option>
+              <option value="-1">-1 半音</option>
+              <option value="1">+1 半音</option>
+              <option value="2">+2 半音</option>
+              <option value="3">+3 半音</option>
+              <option value="4">+4 半音</option>
+              <option value="5">+5 半音</option>
+              <option value="6">+6 半音</option>
+            </select>
+          </label>
+          <label class="field">
+            <span>曲速 BPM</span>
+            <input id="bpmInput" type="number" min="30" max="260" step="0.5" value="96">
+          </label>
+          <div class="field action-col">
+            <button id="applyArrangeBtn" class="primary" type="button">更新编配</button>
+          </div>
+        </div>
+      </div>
+
+      <!-- 暖纸吉卜力双轨钢琴卷帘与分轨试听 -->
+      <div class="card">
+        <div class="transport-bar">
+          <div class="transport-left">
+            <button id="playBtn" class="primary" type="button">▶ 试听双轨编配</button>
+            <button id="stopBtn" class="secondary" type="button">■ 停止</button>
+            <span id="timeReadout" class="time-readout">00:00 / 00:00 · 第 1 小节</span>
+          </div>
+          <div class="transport-toggles">
+            <label class="toggle-pill rh"><input id="muteRhCheck" type="checkbox" checked> 右手旋律</label>
+            <label class="toggle-pill lh"><input id="muteLhCheck" type="checkbox" checked> 左手钢琴</label>
+            <label id="origAudioWrap" class="toggle-pill orig hidden"><input id="playOrigCheck" type="checkbox"> 对照原声</label>
+          </div>
+        </div>
+
+        <div class="roll-container" id="rollContainer">
+          <canvas id="rollCanvas" height="310"></canvas>
+        </div>
+        <audio id="origAudioEl" class="hidden" preload="auto"></audio>
+      </div>
+
+      <!-- YuE2 声学风格转绘与导出面板 -->
+      <div class="card" id="secYue2">
+        <div class="export-header">
+          <div>
+            <div class="card-head tight">
+              <span class="step-num apricot">3</span>
+              <h2>导出乐谱、星砖直通与 YuE2 声学风格渲染</h2>
+            </div>
+            <p class="hint">双轨 MIDI 与双谱表 MusicXML 可直接拖入「星砖」或 MuseScore；若在 5070 Ti 电脑上运行，可直接调用本地 YuE2 渲染风格化钢琴音频。</p>
+          </div>
+          <div class="export-btns">
+            <button class="primary" data-export="mid" type="button">双轨 MIDI (.mid)</button>
+            <button class="secondary accent-btn" data-export="musicxml" type="button">双谱表 (.musicxml)</button>
+            <button class="secondary" data-export="abc" type="button">主奏谱 (.abc)</button>
+            <button class="secondary" data-export="tile.json" type="button">星砖包 (.tile.json)</button>
+          </div>
+        </div>
+
+        <div class="tabs">
+          <button class="tab active" data-tab="tabYue2" type="button">YuE2 声学转风格 / 转钢琴</button>
+          <button class="tab" data-tab="tabTile" type="button">星砖简谱与和弦直通</button>
+          <button class="tab" data-tab="tabAbc" type="button">ABC 主奏谱在线微调</button>
+        </div>
+
+        <!-- Tab 1: YuE2 Orchestration Studio -->
+        <div id="tabYue2" class="tab-panel">
+          <div class="yue2-grid">
+            <div>
+              <div class="code-head">
+                <span>目标风格提示词（Style Prompt，切换上方预设自动同步）</span>
+                <button class="chip-action subtle" data-copy="yue2PromptBox" type="button">复制提示词</button>
+              </div>
+              <input id="yue2PromptBox" class="text-input" type="text" placeholder="Solo acoustic grand piano, Studio Ghibli warm cinema arrangement...">
+
+              <div class="form-grid-3 mt">
+                <label class="field">
+                  <span>规划模式 (CoT)</span>
+                  <select id="yue2CotSelect">
+                    <option value="melody">melody（纯旋律规划，彻底改风格/转钢琴）</option>
+                    <option value="full">full（保留原和弦，重绘音色与编曲）</option>
+                  </select>
+                </label>
+                <label class="field">
+                  <span>随机种子 (Seed)</span>
+                  <input id="yue2SeedInput" type="number" value="42">
+                </label>
+                <label class="field">
+                  <span>输出音频格式</span>
+                  <select id="yue2ExtSelect">
+                    <option value="flac">FLAC 无损音频</option>
+                    <option value="wav">WAV 音频</option>
+                  </select>
+                </label>
+              </div>
+
+              <label class="checkbox-row mt">
+                <input id="yue2SliceCheck" type="checkbox">
+                <span>仅用当前选中的小节片段（第 <span id="yue2SliceRangeText">1–16</span> 小节）送入 YuE2 渲染</span>
+              </label>
+
+              <div class="code-head mt">
+                <span>歌词 / 段落结构标签（纯钢琴器乐保留 [Instrumental] 即可）</span>
+              </div>
+              <textarea id="yue2LyricsBox" class="code-area" rows="3" placeholder="[Instrumental]">[Instrumental]</textarea>
+
+              <div class="btn-row mt">
+                <button id="runYue2Btn" class="apricot-btn" type="button">发送至本地 YuE2 渲染风格音频</button>
+                <button id="openCfgFromYue2Btn" class="secondary" type="button">配置本机 YuE2 路径</button>
+              </div>
+            </div>
+
+            <div class="sub-card">
+              <div class="panel-bar tight-bar">
+                <h3>YuE2 渲染队列与回扒闭环</h3>
+                <span class="meta-badge warm" id="yue2BackendBadge">cli_command</span>
+              </div>
+              <div id="yue2RenderList" class="render-list">
+                <p class="hint">尚无渲染记录。在 Windows RTX 5070 Ti 上配置好本机 YuE2 后，点击左侧按钮即可生成 48kHz 风格化钢琴音频，并支持一键回扒成新曲谱。</p>
+              </div>
+              <pre id="yue2LiveLogs" class="log-box hidden"></pre>
+            </div>
+          </div>
+
+          <details class="fold-box mt">
+            <summary>查看将送入 YuE2 的纯旋律规划谱（melody_only ABC）</summary>
+            <div class="code-head mt">
+              <span>可直接用于外部 YuE2 脚本的 ABC</span>
+              <button class="chip-action subtle" data-copy="yue2AbcBox" type="button">复制 ABC</button>
+            </div>
+            <textarea id="yue2AbcBox" class="code-area" rows="6" readonly></textarea>
+          </details>
+        </div>
+
+        <!-- Tab 2: Star Tile Jianpu & Chords -->
+        <div id="tabTile" class="tab-panel hidden">
+          <div class="dual-code">
+            <div>
+              <div class="code-head">
+                <span>主旋律简谱（已对齐 C4–C5 自然白键调）</span>
+                <button class="chip-action" data-copy="jianpuMelodyBox" type="button">复制主轨简谱</button>
+              </div>
+              <textarea id="jianpuMelodyBox" class="code-area" rows="5" readonly></textarea>
+            </div>
+            <div>
+              <div class="code-head">
+                <span>对齐小节和弦轨（适配星砖双轨和弦引擎）</span>
+                <button class="chip-action" data-copy="chordTrackBox" type="button">复制和弦轨</button>
+              </div>
+              <textarea id="chordTrackBox" class="code-area" rows="5" readonly></textarea>
+            </div>
+          </div>
+          <div class="code-head mt">
+            <span>左手伴奏转换副轨简谱（供双行独立声部导入）</span>
+            <button class="chip-action subtle" data-copy="jianpuBackingBox" type="button">复制副轨简谱</button>
+          </div>
+          <textarea id="jianpuBackingBox" class="code-area" rows="3" readonly></textarea>
+        </div>
+
+        <!-- Tab 3: Live ABC Editor -->
+        <div id="tabAbc" class="tab-panel hidden">
+          <p class="hint">可直接修改和弦记号（如 <code>"Am7"</code> → <code>"Fmaj7"</code>）、音符或段落标记 <code>[P:Chorus]</code>，应用后立即更新所有 6 种符号钢琴编配与 YuE2 输入谱。</p>
+          <textarea id="abcEditorBox" class="code-area" rows="10" spellcheck="false"></textarea>
+          <div class="btn-row mt">
+            <button id="applyAbcBtn" class="primary" type="button">应用 ABC 修改并重编配</button>
+          </div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <div id="toast" class="toast hidden" role="status"></div>
+  <script type="module" src="/app.js"></script>
+</body>
+</html>

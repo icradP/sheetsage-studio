@@ -1,0 +1,8 @@
+# Official m-a-p/SheetSage2 inference dependencies (Apple Silicon MPS / CUDA / CPU)
+torch>=2.5.0,<2.9.0
+torchaudio>=2.5.0,<2.9.0
+transformers==4.45.2
+huggingface-hub>=0.26.0,<1.0.0
+safetensors>=0.4.5,<1.0.0
+scipy>=1.13.0,<2.0.0
+accelerate>=0.33.0,<2.0.0
