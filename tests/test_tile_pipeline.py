@@ -62,6 +62,9 @@ class TilePipelineTests(unittest.TestCase):
         self.engine.transcribe_sheetsage2.side_effect = self.transcribe
         self.ready = self.enterContext(patch.object(tiles, "_available", return_value=True))
         self.worker = self.enterContext(patch.object(tiles, "_render", side_effect=self.render))
+        self.piano = self.enterContext(patch.object(
+            tiles, "render_piano", side_effect=lambda score, path: path.write_bytes(b"pure piano")
+        ))
 
     def make_client(self):
         def save(doc, job):
@@ -98,6 +101,7 @@ class TilePipelineTests(unittest.TestCase):
 
     def test_default_instrumental_ends_after_retranscription_preserves_all_pitches_and_audio(self):
         self.assertTrue(self.client.get(self.url).json()["original_score"])
+        self.assertTrue(self.client.get(self.url).json()["piano_only"])
         with patch.object(tiles, "arrange_lead_sheet") as arrange, patch.object(tiles, "export_star_tile_payload") as export:
             initial = self.client.post(self.url, files=self.file)
             state = self.wait(initial)
@@ -108,11 +112,14 @@ class TilePipelineTests(unittest.TestCase):
             arrange.assert_not_called()
             export.assert_not_called()
         self.assertFalse((self.base / state["id"] / "tiles.json").exists())
-        self.assertEqual(self.events, [b"source", (RAW.strip(), "", 42), b"rendered"])
+        self.assertIn("solo piano", tiles.PIANO_STYLE)
+        self.assertEqual(self.events, [b"source", (RAW.strip(), tiles.PIANO_STYLE, 7), b"rendered"])
         self.client = self.make_client()
-        self.assertEqual(self.client.get(state["audio_url"]).content, b"rendered")
+        self.assertEqual(state["audio_kind"], "piano")
+        self.assertEqual(self.client.get(state["audio_url"]).content, b"pure piano")
         self.assertEqual((self.base / state["source_job_id"] / "source.mp3").read_bytes(), b"source")
         raw = self.client.get(state["result_url"]).json()
+        self.piano.assert_called_once_with(raw, self.base / state["job_id"] / "piano.flac")
         self.assertEqual(raw, self.client.get(state["original_url"]).json())
         self.assertEqual(raw["schema"], "studio-score/v1")
         self.assertEqual(raw["bpm"], 114)
@@ -152,13 +159,13 @@ class TilePipelineTests(unittest.TestCase):
         with patch.object(tiles, "arrange_lead_sheet", wraps=tiles.arrange_lead_sheet) as arrange:
             state = self.wait(self.client.post(self.url, files=self.file, data=data))
             self.assertEqual(state["status"], "done", state)
-            self.assertEqual(self.events, [b"source", (RAW.strip(), "steel guitar", 71), b"rendered"])
+            self.assertEqual(self.events, [b"source", (RAW.strip(), tiles.PIANO_STYLE, 71), b"rendered"])
             self.engine.unload_model.assert_called_once()
             arrange.assert_called_once_with(self.saved[state["job_id"]], style="star_tile",
                                             gait="walk", tile_mode="protect", transpose="auto")
             self.assertNotEqual(state["job_id"], state["source_job_id"])
         self.client = self.make_client()  # Durable status, result and preview after restarting.
-        self.assertEqual(self.client.get(state["audio_url"]).content, b"rendered")
+        self.assertEqual(self.client.get(state["audio_url"]).content, b"pure piano")
         result = self.client.get(state["tile_url"]).json()
         self.assertEqual(result["bpm"], 114)
         self.assertEqual(result["schema"], "star-tile-bridge/v1")
@@ -168,10 +175,18 @@ class TilePipelineTests(unittest.TestCase):
         original = state.pop("original_url")
         state.pop("result_url")
         state.pop("output")
+        state.pop("audio_kind")
+        (self.base / state["job_id"] / "piano.flac").unlink()
         status_file = self.base / state["id"] / "pipeline.json"
         status_file.write_text(json.dumps(state), encoding="utf-8")
         self.assertEqual(self.client.get(self.url + "/" + state["id"]).json()["output"], "tiles")
         self.assertEqual(self.client.get(original).json()["bpm"], 114)
+        self.piano.reset_mock()
+        for _ in range(2):
+            self.assertEqual(self.client.get(state["audio_url"]).content, b"pure piano")
+        self.piano.assert_called_once()
+        self.assertEqual(self.piano.call_args[0][0]["bpm"], 114)
+        self.assertEqual((self.base / state["job_id"] / "source.flac").read_bytes(), b"rendered")
         self.assertEqual(self.client.get(state["tile_url"]).json(), result)
         (self.base / state["job_id"] / "doc.json").unlink()
         self.assertEqual(self.client.get(original).status_code, 404)
@@ -194,6 +209,15 @@ class TilePipelineTests(unittest.TestCase):
         self.assertEqual(self.client.get(state["audio_url"]).content, b"source")
         self.assertEqual(self.events, [b"source"])
         self.worker.assert_not_called()
+        self.piano.assert_not_called()
+
+    def test_piano_error_never_exposes_unverified_mix(self):
+        self.piano.side_effect = RuntimeError("FFmpeg unavailable")
+        with self.assertLogs(level="ERROR"):
+            state = self.wait(self.client.post(self.url, files=self.file))
+        self.assertEqual(state["stage"], "piano")
+        self.assertIsNone(state["audio_url"])
+        self.assertEqual(self.client.get(self.url + "/" + state["id"] + "/audio").status_code, 409)
 
     def test_render_error_preserves_first_job_without_silent_substitution(self):
         self.worker.side_effect = RuntimeError("insufficient VRAM")

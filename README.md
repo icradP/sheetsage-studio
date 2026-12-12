@@ -22,16 +22,16 @@ SHEETSAGE2_MODEL_PATH=../sheetsage2/models/sheet
 
 在[地砖编辑器](https://github.com/icradP/music-tile-studio)的 Windows 桌面版打开「音频扒谱」。可选择本地录音（最大 64 MB）或已有素材。通过「模型管理」选择内置安装（4186）或连接已有抄谱屋（4176）。使用单个 Uvicorn 工作进程以共用推理锁。编辑器的纯静态网页版不连接模型服务，可导入已下载的原谱。
 
-「YuE2 器乐编曲」用 SheetSage2 得到原曲乐谱，将人声旋律转到乐器，以旋律为条件生成音频，然后用 SheetSage2 回扒。默认到此结束，保留回扒音高、起点、时值、小节与声部。可以分别下载器乐 FLAC 和原谱 `.score.json`。八音盒、手铃、8-bit 和八音音阶等风格通过提示词控制，实际音域由模型输出决定。导入编辑器后，可先试听，再自行选择「移调并另存八音谱」。如只配置 SheetSage2，可选「原曲直接扒谱」生成地砖谱。
+地砖编辑器的「YuE2 钢琴独奏」固定为钢琴编曲。SheetSage2 扒出原曲后，YuE2 根据旋律生成中间录音，SheetSage2 再次识别。试听与下载的 FLAC 由钢琴按回扒谱逐音演奏，避免中间录音夹带其他乐器或哼唱。优先读取本机 `pretty_midi 0.2.10` 随附的 TimGM6mb 钢琴音色，缺少对应音色时使用合成钢琴。回扒原谱 `.score.json` 保留音高、起点、时值、小节与声部。导入编辑器后可自行选择「移调并另存八音谱」。如只配置 SheetSage2，可选「原曲直接扒谱」生成地砖谱。
 
 YuE2 默认读取相邻的 `../yue2` 目录，包括官方 `skills/yue2-music/instrumental/scripts`、`.venv`、`models/mot` 和 `models/vae`。位置可通过 `YUE2_TILES_ROOT`、`YUE2_TILES_PYTHON`、`YUE2_TILES_MODEL`、`YUE2_TILES_VAE` 覆盖。此流程独立于下方的翻唱桥接配置。
 
 | 请求 | 用途 |
 | --- | --- |
-| `GET /api/pipeline/tiles` | 查看模型可用状态、本机任务占用和原谱支持标记 `original_score` |
-| `POST /api/pipeline/tiles` | multipart 表单，`file` 和 `material_key` 二选一。可传 `mode`（instrumental 或 direct）、`output`（original 或 tiles）、`style_prompt`、`gait`（仅地砖谱需要）、`seed`、`title` |
+| `GET /api/pipeline/tiles` | 查看模型可用状态、本机任务占用、原谱支持 `original_score` 和钢琴输出 `piano_only` |
+| `POST /api/pipeline/tiles` | multipart 表单，`file` 和 `material_key` 二选一。可传 `mode`（instrumental 钢琴独奏或 direct 直接扒谱）、`output`（original 或 tiles）、`gait`（仅地砖谱需要）、`seed`、`title`。忽略旧版的自定义风格参数 |
 | `GET /api/pipeline/tiles/{id}` | 查询阶段、进度、错误、原谱与结果编号 |
-| `GET /api/pipeline/tiles/{id}/audio` | 试听器乐音频 |
+| `GET /api/pipeline/tiles/{id}/audio` | 钢琴任务提供回扒后的钢琴 FLAC，旧任务首次访问时按已保存的回扒谱生成。直接扒谱任务提供原始录音 |
 | `GET /api/pipeline/tiles/{id}/result` | 返回选定输出。器乐模式默认原谱 `studio-score/v1`，直接扒谱默认八音包 `star-tile-bridge/v1`。旧客户端如需八音包请指定 `output=tiles` |
 | `GET /api/pipeline/tiles/{id}/original` | 读取最终扒谱原谱，也可恢复已有成功任务的原谱。器乐模式只读取第二次扒谱结果，不重新推理 |
 

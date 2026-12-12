@@ -20,11 +20,12 @@ from .exporters import export_original_score, export_star_tile_payload
 from .materials import material_audio
 from .media_worker import AUDIO_EXTENSIONS, MAX_BYTES
 from .models import LeadSheetDoc
+from .tile_piano import render_piano
 from .tile_arrangement import Gait
 from .tile_review import LOCK as gpu_lock
 
 PREFIX = "/api/pipeline/tiles"
-DEFAULT_STYLE = "instrumental, solo acoustic piano, clear lead melody, light accompaniment, no vocals"
+PIANO_STYLE = "Instrumental, warm solo piano, gentle and lyrical"
 
 
 def _runtime(base: Path) -> dict:
@@ -47,7 +48,7 @@ def _available(runtime: dict) -> bool:
 
 def _render(folder, runtime, abc, style, seed, hf_home):
     (folder / "source.abc").write_text(abc, encoding="utf-8")
-    request = {**runtime, "style": style or DEFAULT_STYLE, "seed": seed}
+    request = {**runtime, "style": style, "seed": seed}
     (folder / "request.json").write_text(json.dumps(request, default=str), encoding="utf-8")
     worker = Path(__file__).with_name("tile_instrumental.py").resolve()
     with (folder / "render.log").open("wb") as log:
@@ -114,6 +115,7 @@ def tile_pipeline_router(base, jobs, engine, yue, save_job, local_origins):
     runtime = _runtime(base)
     active = {}
     state_lock = threading.Lock()
+    piano_lock = threading.Lock()
 
     @router.get("")
     def capabilities():
@@ -124,11 +126,11 @@ def tile_pipeline_router(base, jobs, engine, yue, save_job, local_origins):
         if not sheet:
             detail = "请先配置 SheetSage2 和本地权重。"
         elif not instrumental:
-            detail = "可直接扒谱。器乐改编需配置本地 YuE2 环境、官方器乐脚本和模型。"
+            detail = "可直接扒谱。钢琴改编需配置本地 YuE2 环境、官方器乐脚本和模型。"
         else:
             detail = "SheetSage2 与 YuE2 本地环境已就绪。"
         return dict(ready=sheet and instrumental, sheetsage_ready=sheet, yue2_ready=instrumental,
-                    busy=busy, detail=detail, original_score=True)
+                    busy=busy, detail=detail, original_score=True, piano_only=True)
 
     def update(**changes):
         with state_lock:
@@ -146,7 +148,7 @@ def tile_pipeline_router(base, jobs, engine, yue, save_job, local_origins):
         save_job(doc, audio.parent.name)
         return doc
 
-    def run(audio, title, mode, style, gait, seed, output):
+    def run(audio, title, mode, gait, seed, output):
         try:
             task = audio.parent.name
             url = f"{PREFIX}/{task}"
@@ -157,16 +159,19 @@ def tile_pipeline_router(base, jobs, engine, yue, save_job, local_origins):
                 # Never feed synthesized, transposed or tile-adapted ABC to YuE2.
                 target = jobs / uuid.uuid4().hex[:12]
                 target.mkdir()
-                update(stage="render", progress=25, job_id=target.name, message="YuE2 正在读取原谱并准备器乐改编")
+                update(stage="render", progress=25, job_id=target.name, message="YuE2 正在按原谱编写钢琴版")
                 if doc.source_kind != "sheetsage2" or not all(
                     re.search(rf"(?m)^V:\s*{voice}\b", doc.raw_abc) for voice in ("Vocal", "Ins")
                 ):
                     raise RuntimeError("未获取到 SheetSage2 原生 ABC 乐谱。")
                 engine.unload_model()
-                audio = _render(target, runtime, doc.raw_abc, style, seed, engine.hf_home)
-                update(stage="retranscribe", progress=76, audio_url=url + "/audio",
-                       message="SheetSage2 正在重新识别器乐版")
-                doc = transcribe(audio, title + " · 器乐版")
+                audio = _render(target, runtime, doc.raw_abc, PIANO_STYLE, seed, engine.hf_home)
+                # YuE2 can add strings or humming despite a piano-only prompt.
+                # Its waveform is input to the second transcription, never the preview.
+                update(stage="retranscribe", progress=76, message="SheetSage2 正在回扒钢琴版")
+                doc = transcribe(audio, title + " · 钢琴独奏")
+                update(stage="piano", progress=92, message="正在按回扒原谱演奏钢琴独奏")
+                render_piano(export_original_score(doc), target / "piano.flac")
             if output == "original":
                 # Save the unrounded result beside the final recording. Never use
                 # the first transcription in place of a missing instrumental one.
@@ -175,7 +180,7 @@ def tile_pipeline_router(base, jobs, engine, yue, save_job, local_origins):
                 )
                 update(status="done", stage="done", progress=100, job_id=audio.parent.name,
                        audio_url=url + "/audio", result_url=url + "/result", original_url=url + "/original",
-                       message="器乐版回扒完成，已保留原谱" if mode == "instrumental" else "原曲扒谱完成，已保留原谱")
+                       message="钢琴独奏完成，已保留回扒原谱" if mode == "instrumental" else "原曲扒谱完成，已保留原谱")
                 return
             update(stage="adapt", progress=94, job_id=audio.parent.name, audio_url=url + "/audio",
                    message="正在按旋律轮廓适配八音地砖")
@@ -201,8 +206,8 @@ def tile_pipeline_router(base, jobs, engine, yue, save_job, local_origins):
     def submit(request: Request, file: UploadFile | None = File(None), material_key: str = Form(""),
                mode: Literal["instrumental", "direct"] = Form("instrumental"),
                output: Literal["original", "tiles"] | None = Form(None),
-               style_prompt: str = Form("", max_length=1000), gait: Gait = Form("run"),
-               seed: int = Form(42, ge=0, lt=2**63), title: str = Form("", max_length=250)):
+               gait: Gait = Form("run"), seed: int = Form(7, ge=0, lt=2**63),
+               title: str = Form("", max_length=250)):
         origin = request.headers.get("origin")
         if origin and origin not in local_origins and origin != str(request.base_url).rstrip("/"):
             raise HTTPException(403, "请从本机编辑器启动任务。")
@@ -240,8 +245,7 @@ def tile_pipeline_router(base, jobs, engine, yue, save_job, local_origins):
                            tile_url=None, result_url=None, original_url=None)
             update(**initial)
             threading.Thread(target=run, daemon=True,
-                             args=(audio, title.strip() or path.stem, mode, style_prompt.strip(), gait, seed,
-                                   output)).start()
+                             args=(audio, title.strip() or path.stem, mode, gait, seed, output)).start()
             return initial
         except Exception:
             with state_lock:
@@ -267,6 +271,10 @@ def tile_pipeline_router(base, jobs, engine, yue, save_job, local_origins):
             _progress(state, jobs / (state["job_id"] or task))
         # Completed jobs created before the output selector always produced tiles.
         state.setdefault("output", "tiles")
+        if state.get("mode") == "instrumental":
+            state["audio_kind"] = "piano"
+            if state["status"] != "done":
+                state["audio_url"] = None
         if state["status"] == "done":
             state.setdefault("result_url", f"{PREFIX}/{task}/result")
             state.setdefault("original_url", f"{PREFIX}/{task}/original")
@@ -277,15 +285,26 @@ def tile_pipeline_router(base, jobs, engine, yue, save_job, local_origins):
         state = read(task)
         if not state["audio_url"]:
             raise HTTPException(409, "试听音频尚未就绪。")
+        if state["mode"] == "instrumental":
+            folder = final_folder(task, state)
+            piano = folder / "piano.flac"
+            # Older tasks keep the model recording on disk. Reuse their final
+            # notes and generate the piano file once, including for range requests.
+            if not piano.is_file():
+                with piano_lock:
+                    if not piano.is_file():
+                        try:
+                            render_piano(final_score(folder), piano)
+                        except (OSError, ValueError, RuntimeError) as exc:
+                            raise HTTPException(422, "钢琴试听生成失败，请检查原谱和 FFmpeg。") from exc
+            return FileResponse(piano, media_type="audio/flac")
         folder = jobs / state["job_id"]
         audio = next((p for p in folder.glob("source.*") if p.suffix in AUDIO_EXTENSIONS), None)
         if not audio:
             raise HTTPException(404, "未找到试听音频。")
         return FileResponse(audio)
 
-    @router.get("/{task}/original")
-    def original(task: str):
-        state = read(task)
+    def final_folder(task, state):
         if state["status"] != "done":
             raise HTTPException(409, "扒谱尚未完成。")
         job = state.get("job_id") or ""
@@ -296,10 +315,12 @@ def tile_pipeline_router(base, jobs, engine, yue, save_job, local_origins):
                 raise HTTPException(409, "缺少器乐版回扒结果。")
         elif state.get("mode") != "direct" or job != task:
             raise HTTPException(409, "无法确认最终扒谱任务。")
-        folder = jobs / job
+        return jobs / job
+
+    def final_score(folder):
         raw = folder / "original.json"
         if raw.is_file():
-            return FileResponse(raw, media_type="application/json")
+            return json.loads(raw.read_text(encoding="utf-8"))
         # Legacy jobs have only doc.json in the final transcription directory.
         # Do not fall back to the source job or re-run transcription.
         doc_path = folder / "doc.json"
@@ -312,6 +333,10 @@ def tile_pipeline_router(base, jobs, engine, yue, save_job, local_origins):
         if doc.source_kind != "sheetsage2" or not (doc.vocal_notes or doc.inst_notes):
             raise HTTPException(422, "没有可用的 SheetSage2 原谱。")
         return export_original_score(doc)
+
+    @router.get("/{task}/original")
+    def original(task: str):
+        return final_score(final_folder(task, read(task)))
 
     @router.get("/{task}/result")
     def result(task: str):
