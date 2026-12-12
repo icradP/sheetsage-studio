@@ -1,4 +1,5 @@
 .venv/
+.env
 .cache/
 data/
 __pycache__/

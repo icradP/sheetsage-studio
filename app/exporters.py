@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import math
+import base64
+from dataclasses import replace
 import struct
 from typing import Any
 import xml.etree.ElementTree as ET
@@ -466,7 +468,7 @@ def _notes_to_star_tile_jianpu(notes: list[ArrangedNote], total_beats: float, ba
         nonlocal at
         cur_sym = sym
         rem = ticks
-        while rem > 0 and len(tokens) < 508:
+        while rem > 0:
             if at > 0 and at % bar_ticks == 0:
                 tokens.append("|")
             to_bar_end = bar_ticks - (at % bar_ticks)
@@ -495,7 +497,7 @@ def _notes_to_star_tile_jianpu(notes: list[ArrangedNote], total_beats: float, ba
     # Format 4 bars per line
     bars_str = " ".join(tokens).split(" | ")
     lines = [" | ".join(bars_str[i : i + 4]) for i in range(0, len(bars_str), 4)]
-    return "\n".join(lines)
+    return " |\n".join(lines)
 
 
 def _map_chord_to_star_tile(chord: ChordSpan, shift_to_c: int) -> str:
@@ -539,6 +541,13 @@ def _map_chord_to_star_tile(chord: ChordSpan, shift_to_c: int) -> str:
     return pick if pick in STAR_TILE_SUPPORTED_CHORDS else base_name
 
 
+def export_down_midi(arranged: ArrangedScore, variant: str) -> bytes:
+    pitches = arranged.tile_info["protection"][variant]
+    lead = [n for n in arranged.notes if n.role=="lead" and n.hand==0]
+    line = [replace(n,midi=m) for n,m in zip(lead,pitches,strict=True)]
+    return export_dual_track_midi(replace(arranged,notes=line))
+
+
 def export_star_tile_payload(doc: LeadSheetDoc, arranged: ArrangedScore) -> dict[str, Any]:
     """Generate Jianpu + Chord Track + Dual-track notes directly usable by music-tile-studio."""
     _, tonic_pc, mode = parse_key_string(arranged.key)
@@ -546,6 +555,9 @@ def export_star_tile_payload(doc: LeadSheetDoc, arranged: ArrangedScore) -> dict
     target_pc = 9 if mode == "minor" else 0
     raw_shift = (target_pc - tonic_pc) % 12
     shift_to_c = raw_shift - 12 if raw_shift > 6 else raw_shift
+    if arranged.style == "star_tile":
+        # The arranger already transposed both tracks and folded them onto the eight tiles.
+        shift_to_c = 0
 
     rh_notes = [n for n in arranged.notes if n.hand == 0 and n.role == "lead"]
     if not rh_notes:
@@ -574,13 +586,33 @@ def export_star_tile_payload(doc: LeadSheetDoc, arranged: ArrangedScore) -> dict
             bar_chords_out.append(mapped[0] if mapped[0] == mapped[1] else f"{mapped[0]} {mapped[1]}")
 
     chord_lines = [" | ".join(bar_chords_out[i : i + 4]) for i in range(0, len(bar_chords_out), 4)]
-    chord_track_str = "\n".join(chord_lines)
+    chord_track_str = " |\n".join(chord_lines)
+
+    # Use exact beat offsets for the whole-score importer. The editable text is quantized.
+    pitches = {"1": 60, "2": 62, "3": 64, "4": 65, "5": 67, "6": 69, "7": 71, "1'": 72}
+    tile_notes = []
+    for note in sorted(rh_notes + lh_notes, key=lambda n: (n.beat, n.hand, n.midi)):
+        if not 0 <= note.beat < arranged.total_beats or note.duration <= 0:
+            continue
+        degree = _midi_to_tile_degree(note.midi + shift_to_c)
+        tile_notes.append({
+            "beat": round(note.beat, 6),
+            "length": round(min(note.duration, arranged.total_beats - note.beat), 6),
+            "hand": note.hand, "midi": pitches[degree],
+        })
 
     preset_meta = STYLE_PRESETS.get(arranged.style, STYLE_PRESETS["pop_ballad"])
     melody_only_abc = synthesize_abc_from_doc(doc, melody_only=True)
+    variants = {}
+    audit = (arranged.tile_info or {}).get("protection",{})
+    if audit.get("status") in ("down","interval"):
+        variants["melody_midi"] = {kind:base64.b64encode(export_down_midi(arranged,kind)).decode("ascii")
+                                   for kind in ("strict","uniform") if kind in audit}
 
     return {
         "schema": "star-tile-bridge/v1",
+        **variants,
+        **({"tile_info": arranged.tile_info} if arranged.tile_info is not None else {}),
         "title": arranged.title,
         "style": arranged.style,
         "style_label": arranged.style_label,
@@ -590,6 +622,8 @@ def export_star_tile_payload(doc: LeadSheetDoc, arranged: ArrangedScore) -> dict
         "white_key_shift_applied": shift_to_c,
         "start_bar": arranged.start_bar,
         "end_bar": arranged.end_bar,
+        "bars": [b.to_dict() for b in arranged.bars],
+        "notes": tile_notes,
         "jianpu_melody": melody_jianpu,
         "chord_track": chord_track_str,
         "accompaniment_jianpu": backing_jianpu,

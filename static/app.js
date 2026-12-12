@@ -1,3 +1,5 @@
+import { bindLibrary } from './materials.js';
+
 const state = {
   jobId: null,
   leadSheet: null,
@@ -8,7 +10,10 @@ const state = {
   config: null,
   styles: [],
   demos: [],
-  selectedStyle: 'pop_ballad',
+  selectedStyle: 'star_tile',
+  gait: 'run',
+  compare: null,
+  settings: null,
   playing: false,
   playStartCtxTime: 0,
   playOffsetBeat: 0,
@@ -57,7 +62,9 @@ function renderOrchestrationStatus(ss2, y2, cfg = null) {
   const dot = el('engineDot');
   dot.className = 'dot' + (ss2Ready || y2?.ready ? ' ready' : '');
 
-  if (ss2.setup?.running) {
+  if (ss2.isolated) {
+    el('engineSummaryText').textContent = 'SheetSage2 就绪 · CUDA';
+  } else if (ss2.setup?.running) {
     el('engineSummaryText').textContent = `配置 SheetSage2 (${ss2.setup.step})...`;
   } else if (ss2Ready) {
     const gpuTag = ss2.gpu_name ? `${ss2.gpu_name}` : String(ss2.device).toUpperCase();
@@ -81,6 +88,8 @@ function renderOrchestrationStatus(ss2, y2, cfg = null) {
   }
 
   if (y2) {
+    el('runYue2Btn').disabled = !y2.ready || Boolean(state.yue2PollTimer);
+    el('runYue2Btn').textContent = y2.ready ? '发送至本地 YuE2 渲染风格音频' : '配置 YuE2 后可渲染音频';
     el('yue2StatusLine').textContent = `当前状态：${y2.detail}`;
     el('yue2BackendBadge').textContent = `${y2.backend}${y2.ready ? ' · 已就绪' : ' · 待配置'}`;
   }
@@ -92,7 +101,8 @@ function renderOrchestrationStatus(ss2, y2, cfg = null) {
     logsBox.scrollTop = logsBox.scrollHeight;
   }
 
-  el('installEngineBtn').disabled = Boolean(ss2.setup?.running);
+  el('installEngineBtn').disabled = Boolean(ss2.setup?.running || ss2.isolated);
+  el('installEngineBtn').textContent = ss2.isolated ? '已接入本机独立环境' : '安装并预下载 SheetSage2';
   if (ss2.setup?.running && !state.setupPollTimer) {
     state.setupPollTimer = setInterval(refreshOrchestrationStatus, 2000);
   } else if (!ss2.setup?.running && state.setupPollTimer) {
@@ -162,7 +172,7 @@ function renderDemoButtons(activeId = null) {
       stopPlayback();
       try {
         btn.disabled = true;
-        const bundle = await api(`/api/demos/${encodeURIComponent(d.id)}?style=${encodeURIComponent(state.selectedStyle)}`, {
+        const bundle = await api(`/api/demos/${encodeURIComponent(d.id)}?style=${encodeURIComponent(state.selectedStyle)}&gait=${state.gait}`, {
           method: 'POST',
         });
         renderDemoButtons(d.id);
@@ -178,8 +188,89 @@ function renderDemoButtons(activeId = null) {
   }
 }
 
-function applyJobBundle(bundle, resetControls = false) {
+function syncSuggestedPrompt(force = false) {
+  const prompt = el('yue2PromptBox');
+  if (!force && prompt.value !== prompt.dataset.suggested) return;
+  const words = el('yue2LyricsBox').value.replace(/\[[^\]\n]*\]/g, '').trim();
+  let text = state.tileBridge?.yue2_cover_pack?.style_prompt || '';
+  if (words) {
+    text = text.replace(/\bsolo\s+/ig, '') + ', expressive lead singing with piano accompaniment, preserve the vocal melody';
+  }
+  prompt.value = prompt.dataset.suggested = text;
+}
+
+function renderContour(arr) {
+  const info = arr.tile_info;
+  el('contourPanel').classList.toggle('hidden', !info);
+  el('transposeSelect').options[0].text = info ? '自动选择白键调' : '保持原调 (0)';
+  el('transposeSelect').querySelector('[value="auto_white"]').hidden = Boolean(info);
+  el('transposeSelect').querySelector('[value="keep"]').hidden = !info;
+  if (!info && el('transposeSelect').value === 'keep') el('transposeSelect').value = '0';
+  if (!info) return;
+  document.querySelectorAll('[data-gait]').forEach(btn => {
+    btn.setAttribute('aria-pressed', String(info.gait === btn.dataset.gait));
+  });
+  const change = key => info.before[key] + ' → ' + info.after[key];
+  const metrics = [
+    ['走向反转', change('reversed')], ['大跳', change('leaps')],
+    ['重复动机一致', info.motifs ? info.consistent + ' / ' + info.motifs : '—'],
+    ['主旋律 / 伴奏', arr.rh_note_count + ' / ' + arr.lh_note_count],
+  ];
+  el('contourMetrics').replaceChildren(...metrics.map(([label, value]) => {
+    const item = document.createElement('span');
+    const figure = document.createElement('b');
+    figure.textContent = value;
+    item.append(label, figure);
+    return item;
+  }));
+  const detail = [
+    '每拍约 ' + (info.cells_per_beat / 4).toFixed(2) + ' 砖',
+    '直线踩住约 ' + info.contact_ms + ' 毫秒，另留 ' + info.release_ms + ' 毫秒收音',
+    '移调后改动 ' + info.after.altered + ' 个音名，' + info.after.flattened + ' 处起伏变为同音',
+  ];
+  if (info.merged) detail.push('同一格合并 ' + info.merged + ' 个旋律音');
+  if (info.dense) detail.push(info.dense + ' 处旋律间距不足半砖，排路线时可能需要放慢');
+  el('contourDetail').textContent = detail.join(' · ');
+  const audit = info.protection;
+  const down = audit?.status === 'down';
+  const interval = audit?.status === 'interval';
+  el('downVariants').hidden = !down && !interval;
+  document.querySelector('[data-compare="strict"]').hidden = !down;
+  document.querySelector('[data-export="strict.mid"]').hidden = !down;
+  el('variantInfo').textContent = (down?'保轮廓版允许黑键，必要时可超出 C4–C5。':'') +
+    '等距移调保留原音程。送到星砖的是八个白键版。';
+  const shift = info.shift > 0 ? '+' + info.shift : String(info.shift ?? 0);
+  const summary = [info.source_key + ' → ' + info.target_key, '整体 ' + shift + ' 半音'];
+  if (interval) {
+    summary.push('保留原音程 '+audit.intervals+'/'+audit.edges,
+      '直接保留 '+audit.literal+' 句，整句移八度 '+audit.moved+' 句',
+      audit.reviewed ? 'YuE2 处理 '+audit.reviewed+' 个候选音，实际调整 '+audit.changes.length+' 音（第 '+
+        audit.local_bars.map(b=>b+arr.start_bar-1).join('、')+' 小节）' : '乐句已适配，无需调用 YuE2');
+  } else if (down) {
+    const bars = [...new Set(audit.flattened.map(n=>n.bar+arr.start_bar-1))];
+    summary.push('YuE2 比较 ' + audit.alternatives.length + ' 版，覆盖 ' + audit.reviewed + ' 音',
+      '保轮廓版超出 C4–C5 共 ' + audit.strict_outside + ' 音',
+      '八音砖版 ' + info.after.reversed + ' 处反向，' + audit.flattened.length + ' 处转同音' +
+        (bars.length?'（第 '+bars.join('、')+' 小节）':''));
+  } else if (audit?.status === 'exact') summary.push('主旋律整体移入八音，逐音改写 0 处');
+  else if (audit) {
+    summary.push('保护 ' + audit.anchors + ' 个关键音');
+    if (audit.status === 'reviewed') summary.push('YuE2 复核 ' + audit.reviewed + ' 处，采纳 ' + audit.changes.length + ' 处');
+    else if (audit.status === 'no_conflicts') summary.push('无需调用 YuE2');
+    else if (audit.eligible) summary.push(audit.eligible + ' 处短音可选用 YuE2 复核');
+  }
+  el('tileDecision').textContent = summary.join(' · ');
+  document.querySelector('[data-compare="baseline"]').hidden = down || !audit?.changes.length;
+  document.querySelectorAll('[data-compare]').forEach(btn => { btn.disabled = !arr.rh_note_count; });
+}
+
+function applyJobBundle(bundle, resetControls = false, lyrics = null) {
   stopPlayback();
+  const newSong = state.jobId !== bundle.job_id;
+  if (newSong) {
+    el('yue2LyricsBox').value = lyrics || '[Instrumental]';
+    if (state.jobId) history.replaceState(null, '', location.pathname);
+  }
   state.jobId = bundle.job_id;
   state.leadSheet = bundle.lead_sheet;
   state.arranged = bundle.arranged;
@@ -190,6 +281,23 @@ function applyJobBundle(bundle, resetControls = false) {
 
   const ls = state.leadSheet;
   const arr = state.arranged;
+  const settings = bundle.settings || {};
+  state.gait = settings.gait || 'run';
+  state.settings = {
+    tile_mode: settings.tile_mode || 'protect',
+    style: arr.style, melody_source: arr.melody_source, start_bar: arr.start_bar,
+    end_bar: arr.end_bar, transpose: settings.transpose ?? 0, bpm: arr.bpm, gait: state.gait,
+  };
+  el('tileMode').value = state.settings.tile_mode;
+  if (state.selectedStyle !== arr.style) {
+    state.selectedStyle = arr.style;
+    renderStyleCards();
+  }
+  renderContour(arr);
+  el('openTiles').disabled = !arr.notes.length;
+  el('tileInfo').textContent = '第 ' + arr.start_bar + '–' + arr.end_bar + ' 小节 · ' + arr.bpm +
+    ' BPM · ' + (arr.style === 'star_tile' ? '旋律和伴奏已适配八音' : '发送时转为八音谱');
+  el('currentTrack').textContent = [ls.title, ls.engine_used, arr.bpm + ' BPM', ls.total_bars + ' 小节'].join(' · ');
 
   el('statKey').textContent = `${ls.key} → ${arr.key}`;
   el('statMeter').textContent = `${ls.beats_per_bar}/${ls.beat_unit}`;
@@ -212,8 +320,8 @@ function applyJobBundle(bundle, resetControls = false) {
     el('startBarInput').value = arr.start_bar;
     el('endBarInput').value = arr.end_bar;
     el('bpmInput').value = arr.bpm;
-    el('transposeSelect').value = '0';
-    el('melodySourceSelect').value = 'auto';
+    el('transposeSelect').value = String(settings.transpose ?? 0);
+    el('melodySourceSelect').value = arr.melody_source;
     el('abcEditorBox').value = ls.raw_abc || '';
   }
 
@@ -241,7 +349,7 @@ function applyJobBundle(bundle, resetControls = false) {
   el('jianpuMelodyBox').value = state.tileBridge.jianpu_melody || '';
   el('chordTrackBox').value = state.tileBridge.chord_track || '';
   el('jianpuBackingBox').value = state.tileBridge.accompaniment_jianpu || '';
-  el('yue2PromptBox').value = state.tileBridge.yue2_cover_pack?.style_prompt || '';
+  syncSuggestedPrompt(newSong);
   el('yue2AbcBox').value = state.tileBridge.yue2_cover_pack?.melody_abc || '';
 
   renderYuE2List(state.yue2Renders);
@@ -273,30 +381,67 @@ function renderSectionChips(ls, activeStart, activeEnd) {
   }
 }
 
-async function requestArrange() {
-  if (!state.jobId) return;
+function arrangementParams() {
   const trRaw = el('transposeSelect').value;
-  const transpose = trRaw === 'auto_white' ? 'auto_white' : Number(trRaw);
-  const payload = {
+  const transpose = ['auto_white','keep'].includes(trRaw) ? trRaw : Number(trRaw);
+  return {
     style: state.selectedStyle,
     melody_source: el('melodySourceSelect').value,
+    tile_mode: el('tileMode').value,
+    gait: state.gait,
     start_bar: Math.max(1, Number(el('startBarInput').value) || 1),
     end_bar: Math.max(1, Number(el('endBarInput').value) || 1),
     transpose,
     bpm: Math.max(30, Math.min(260, Number(el('bpmInput').value) || 100)),
   };
+}
+
+let arrangeRequest = 0;
+async function requestArrange() {
+  if (!state.jobId) return;
+  const version = ++arrangeRequest;
+  const job = state.jobId;
+  const payload = arrangementParams();
+  const down = payload.tile_mode === 'yue2_down';
+  const interval = payload.tile_mode === 'interval';
+  if (down && payload.style === 'star_tile' && Number(payload.transpose)>0) {
+    payload.transpose = 0;
+    el('transposeSelect').value = '0';
+    showToast('YuE2 降调已切换为自动选调，可指定负半音数。');
+  }
+  let timer;
+  if (payload.style === 'star_tile' && (interval || down || payload.tile_mode === 'yue2')) {
+    const start = Date.now();
+    el('tileDecision').textContent = interval ? '正在等距移调，检查整句八度位置…' : down ? '正在准备整段降调候选…' : '正在筛选可复核的短音…';
+    timer = setInterval(() => {
+      if (job === state.jobId && version === arrangeRequest)
+        el('tileDecision').textContent = (interval?'正为超出音域的乐句选音':down?'YuE2 正在比较整段降调候选':'正在本机用 YuE2 复核')+' · 已等待 ' + Math.floor((Date.now() - start)/1000) + ' 秒';
+    }, 1000);
+  }
   try {
     el('applyArrangeBtn').disabled = true;
+    el('openTiles').disabled = true;
     const bundle = await api(`/api/jobs/${encodeURIComponent(state.jobId)}/arrange`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(payload),
     });
-    applyJobBundle(bundle, false);
+    if (job === state.jobId && version === arrangeRequest) applyJobBundle(bundle, false);
   } catch (err) {
-    showToast(err.message);
+    if (job === state.jobId && version === arrangeRequest) {
+      state.gait = state.settings.gait;
+      el('tileMode').value = state.settings.tile_mode;
+      renderContour(state.arranged);
+      state.selectedStyle = state.settings.style;
+      renderStyleCards();
+      showToast(err.message);
+    }
   } finally {
-    el('applyArrangeBtn').disabled = false;
+    clearInterval(timer);
+    if (version === arrangeRequest) {
+      el('applyArrangeBtn').disabled = false;
+      el('openTiles').disabled = !state.arranged?.notes.length;
+    }
   }
 }
 
@@ -371,7 +516,7 @@ function renderYuE2List(renders) {
           reBtn.disabled = true;
           reBtn.textContent = '回扒解析中...';
           const bundle = await api(
-            `/api/jobs/${encodeURIComponent(state.jobId)}/yue2/retranscribe/${encodeURIComponent(r.render_id)}?style=${encodeURIComponent(state.selectedStyle)}`,
+            `/api/jobs/${encodeURIComponent(state.jobId)}/yue2/retranscribe/${encodeURIComponent(r.render_id)}?style=${encodeURIComponent(state.selectedStyle)}&gait=${state.gait}`,
             { method: 'POST' },
           );
           applyJobBundle(bundle, true);
@@ -427,6 +572,11 @@ function startYuE2Polling(renderId) {
 
 // --- Warm Ghibli Parchment Dual-Track Piano Roll ---
 
+function playbackNotes() {
+  if (!state.compare) return state.arranged.notes;
+  return state.comparisonNotes;
+}
+
 function drawPianoRoll(playheadBeat = 0) {
   const canvas = el('rollCanvas');
   const container = el('rollContainer');
@@ -451,7 +601,7 @@ function drawPianoRoll(playheadBeat = 0) {
   ctx.fillStyle = '#fffdf6';
   ctx.fillRect(0, 0, cssWidth, cssHeight);
 
-  const notes = arr.notes || [];
+  const notes = playbackNotes();
   let minMidi = 42;
   let maxMidi = 84;
   if (notes.length) {
@@ -537,7 +687,7 @@ function drawPianoRoll(playheadBeat = 0) {
     }
   }
 
-  const showRh = el('muteRhCheck').checked;
+  const showRh = state.compare || el('muteRhCheck').checked;
   const showLh = el('muteLhCheck').checked;
 
   // Draw LH Clover Green first, then RH Warm Apricot on top
@@ -674,10 +824,10 @@ function scheduleLookahead() {
   const curBeat = currentPlayBeat();
   const horizonBeat = Math.min(arr.total_beats, curBeat + 1.5 / secPerBeat);
 
-  const playRh = el('muteRhCheck').checked;
+  const playRh = state.compare || el('muteRhCheck').checked;
   const playLh = el('muteLhCheck').checked;
 
-  for (const n of arr.notes) {
+  for (const n of playbackNotes()) {
     if (n.beat + 1e-4 < state.scheduledUpToBeat) continue;
     if (n.beat >= horizonBeat) break;
     if ((n.hand === 0 && !playRh) || (n.hand === 1 && !playLh)) continue;
@@ -702,11 +852,18 @@ function updateTimeReadout(beat) {
   el('timeReadout').textContent = `${fmt(curSec)} / ${fmt(totSec)} · 第 ${realBar} 小节`;
 }
 
-function startPlayback(fromBeat = null) {
+function startPlayback(fromBeat = null, compare = null) {
   if (!state.arranged) return;
   const arr = state.arranged;
   const ctx = ensureAudioContext();
   stopPlayback(false);
+  if (compare && arr.tile_info) {
+    state.compare = compare;
+    state.comparisonNotes = arr.notes.filter(n => !n.hand).map((n, i) =>
+      compare === 'legacy' ? {...n, midi: arr.tile_info.legacy_lead[i]} :
+      ['strict','uniform','baseline'].includes(compare) ? {...n, midi: arr.tile_info.protection[compare][i]} : n);
+    document.querySelector('[data-compare="' + compare + '"]').textContent = '■ 停止对比';
+  }
 
   let startBeat = fromBeat !== null ? fromBeat : state.playOffsetBeat;
   if (startBeat >= arr.total_beats - 0.1) startBeat = 0;
@@ -718,7 +875,7 @@ function startPlayback(fromBeat = null) {
   el('playBtn').textContent = '⏸ 暂停试听';
 
   const audioEl = el('origAudioEl');
-  if (state.hasAudio && el('playOrigCheck').checked && audioEl.src) {
+  if (!state.compare && state.hasAudio && el('playOrigCheck').checked && audioEl.src) {
     const sliceOffsetBeats = (arr.start_bar - 1) * arr.bar_beats;
     const origBpm = state.leadSheet?.bpm || arr.bpm;
     audioEl.playbackRate = Math.max(0.5, Math.min(2.0, arr.bpm / origBpm));
@@ -755,6 +912,15 @@ function startPlayback(fromBeat = null) {
 function stopPlayback(resetToZero = true) {
   const cur = state.playing ? currentPlayBeat() : state.playOffsetBeat;
   state.playing = false;
+  if (state.compare) {
+    document.querySelector('[data-compare="legacy"]').textContent = '听旧版主旋律';
+    document.querySelector('[data-compare="baseline"]').textContent = '听复核前';
+    document.querySelector('[data-compare="strict"]').textContent = '听保轮廓版';
+    document.querySelector('[data-compare="uniform"]').textContent = '听等距移调';
+    document.querySelector('[data-compare="lead"]').textContent = '听新版主旋律';
+    state.compare = null;
+    state.comparisonNotes = null;
+  }
   if (state.schedulerTimer) {
     clearInterval(state.schedulerTimer);
     state.schedulerTimer = null;
@@ -775,6 +941,7 @@ function stopPlayback(resetToZero = true) {
   if (!audioEl.paused) audioEl.pause();
 
   state.playOffsetBeat = resetToZero ? 0 : Math.min(state.arranged?.total_beats || 0, cur);
+  if (resetToZero) el('rollContainer').scrollLeft = 0;
   el('playBtn').textContent = '▶ 试听双轨编配';
   if (state.arranged) {
     drawPianoRoll(state.playOffsetBeat);
@@ -862,6 +1029,7 @@ function bindEvents() {
     }
   });
 
+  const library = bindLibrary({el, api, showToast, stopPlayback});
   // Upload & Dropzone
   const fileInput = el('fileInput');
   const dropzone = el('dropzone');
@@ -884,42 +1052,75 @@ function bindEvents() {
 
   el('uploadForm').addEventListener('submit', async e => {
     e.preventDefault();
+    if (el('uploadBtn').disabled) return;
+    const material = library.selection();
     const file = fileInput.files?.[0];
-    if (!file) {
+    if (!material && !file) {
       showToast('请先选择一个音频、MIDI 或 ABC 文件');
       return;
     }
     stopPlayback();
     const fd = new FormData();
-    fd.append('file', file);
+    if (!material) fd.append('file', file);
     fd.append('engine', el('engineSelect').value);
     fd.append('style', state.selectedStyle);
+    fd.append('gait', state.gait);
     fd.append('melody_only', el('melodyOnlyCheck').checked ? 'true' : 'false');
 
     const btn = el('uploadBtn');
-    const origTxt = btn.textContent;
-    btn.disabled = true;
-    btn.textContent = '正在扒谱与编配中...';
+    const started = performance.now();
+    library.busy(true);
+    const tick = () => {
+      btn.textContent = '正在扒谱与编配 · ' + Math.floor((performance.now() - started) / 1000) + ' 秒';
+    };
+    tick();
+    const timer = setInterval(tick, 1000);
+    el('importStatus').textContent = material?.title || file.name;
     try {
-      const bundle = await api('/api/transcribe', { method: 'POST', body: fd });
+      const bundle = material
+        ? await api('/api/materials/' + material.key + '/arrange?' + new URLSearchParams(fd), {method:'POST'})
+        : await api('/api/transcribe', { method: 'POST', body: fd });
       renderDemoButtons(null);
-      applyJobBundle(bundle, true);
+      state.selectedStyle = bundle.arranged.style;
+      renderStyleCards();
+      applyJobBundle(bundle, true, material?.lyrics);
+      const link = new URLSearchParams({job: bundle.job_id});
+      if (material) {
+        link.set('material', material.key);
+        link.set('language', material.language);
+        link.set('structure', material.structure);
+      }
+      history.replaceState(null, '', '?' + link);
+      el('importStatus').textContent = '已载入 ' + bundle.lead_sheet.title + ' · ' + bundle.lead_sheet.total_bars + ' 小节';
+      if (window.innerWidth < 930) el('secArrange').scrollIntoView();
       refreshOrchestrationStatus();
       showToast(`解析完成：${bundle.lead_sheet.title}`);
     } catch (err) {
+      el('importStatus').textContent = err.message;
       showToast(err.message, 4200);
     } finally {
-      btn.disabled = false;
-      btn.textContent = origTxt;
+      clearInterval(timer);
+      library.busy(false);
     }
   });
 
   el('applyArrangeBtn').addEventListener('click', requestArrange);
-  for (const id of ['melodySourceSelect', 'transposeSelect']) {
+  document.querySelectorAll('[data-gait]').forEach(btn => btn.onclick = () => {
+    if (state.gait === btn.dataset.gait) return;
+    state.gait = btn.dataset.gait;
+    requestArrange();
+  });
+  document.querySelectorAll('[data-compare]').forEach(btn => btn.onclick = () => {
+    if (state.compare === btn.dataset.compare) return stopPlayback();
+    const first = state.arranged.notes.find(n => !n.hand);
+    if (first) startPlayback(Math.max(0, first.beat - .15), btn.dataset.compare);
+  });
+  for (const id of ['melodySourceSelect', 'transposeSelect', 'tileMode']) {
     el(id).addEventListener('change', requestArrange);
   }
 
   // YuE2 Generate Button
+  el('yue2LyricsBox').addEventListener('input', () => syncSuggestedPrompt());
   el('runYue2Btn').addEventListener('click', async () => {
     if (!state.jobId) {
       showToast('请先载入或扒谱一首曲目');
@@ -971,7 +1172,7 @@ function bindEvents() {
     const rect = canvas.getBoundingClientRect();
     const x = e.clientX - rect.left;
     const beat = Math.max(0, Math.min(meta.totalBeats - 0.1, (x - meta.leftGutter) / meta.pxPerBeat));
-    if (state.playing) startPlayback(beat);
+    if (state.playing) startPlayback(beat, state.compare);
     else {
       state.playOffsetBeat = beat;
       drawPianoRoll(beat);
@@ -980,6 +1181,11 @@ function bindEvents() {
   });
 
   // Exports
+  el('openTiles').onclick = () => {
+    if (!state.jobId || !state.arranged) return;
+    const query = new URLSearchParams({sheet:state.jobId, ...state.settings});
+    window.open('http://127.0.0.1:4173/?' + query, '_blank', 'noopener,noreferrer');
+  };
   document.querySelectorAll('[data-export]').forEach(btn => {
     btn.addEventListener('click', () => {
       if (!state.jobId || !state.arranged) {
@@ -987,14 +1193,7 @@ function bindEvents() {
         return;
       }
       const fmt = btn.getAttribute('data-export');
-      const qs = new URLSearchParams({
-        style: state.selectedStyle,
-        melody_source: el('melodySourceSelect').value,
-        start_bar: String(state.arranged.start_bar),
-        end_bar: String(state.arranged.end_bar),
-        transpose: el('transposeSelect').value,
-        bpm: String(state.arranged.bpm),
-      });
+      const qs = new URLSearchParams(state.settings);
       window.location.href = `/api/jobs/${encodeURIComponent(state.jobId)}/export/${encodeURIComponent(fmt)}?${qs.toString()}`;
     });
   });
@@ -1045,6 +1244,7 @@ function bindEvents() {
           abc,
           title: state.leadSheet?.title || '',
           style: state.selectedStyle,
+          gait: state.gait,
         }),
       });
       applyJobBundle(bundle, true);
@@ -1059,17 +1259,33 @@ function bindEvents() {
   window.addEventListener('resize', () => {
     if (state.arranged && !state.playing) drawPianoRoll(state.playOffsetBeat);
   });
+  return library;
 }
 
 async function init() {
-  bindEvents();
+  const library = bindEvents();
+  const params = new URLSearchParams(location.search);
+  const load = library.refresh(params.get('material'), params);
   try {
     const meta = await api('/api/meta');
     renderOrchestrationStatus(meta.engine, meta.yue2, meta.config);
     state.styles = meta.styles || [];
     state.demos = meta.demos || [];
     renderStyleCards();
-    renderDemoButtons('sunset-station');
+    const job = params.get('job');
+    if (job && /^[0-9a-f]{12}$/.test(job)) {
+      try {
+        const bundle = await api('/api/jobs/' + job + '?restore=true&style=' + state.selectedStyle);
+        await load;
+        const selected = library.selection();
+        renderDemoButtons();
+        applyJobBundle(bundle, true, selected?.key === params.get('material') ? selected.lyrics : null);
+        return;
+      } catch {
+        showToast('暂时无法恢复上次编配，已打开示例。');
+      }
+    }
+    renderDemoButtons(state.demos[0]?.id);
 
     if (state.demos.length) {
       const bundle = await api(`/api/demos/${encodeURIComponent(state.demos[0].id)}?style=${encodeURIComponent(state.selectedStyle)}`, {

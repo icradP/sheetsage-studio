@@ -6,7 +6,7 @@
   <meta name="theme-color" content="#f5f0e2">
   <title>琴风抄谱屋 · SheetSage2 + YuE2 编配台</title>
   <link rel="icon" href="/mark.svg" type="image/svg+xml">
-  <link rel="stylesheet" href="/style.css">
+  <link rel="stylesheet" href="/style.css?v=contour1">
 </head>
 <body>
   <div class="sky-decor" aria-hidden="true">
@@ -28,10 +28,11 @@
       <nav class="page-tabs" aria-label="工作流分区">
         <button type="button" data-jump="secImport" class="active"><em>1</em>导入与扒谱</button>
         <button type="button" data-jump="secArrange"><em>2</em>钢琴编配与试听</button>
-        <button type="button" data-jump="secYue2"><em>3</em>YuE2 渲染与导出</button>
+        <button type="button" data-jump="secYue2"><em>3</em>星砖与导出</button>
       </nav>
 
       <div class="top-actions">
+        <button id="localMusicSearch" class="pill-btn ghost" type="button">音乐搜索</button>
         <button id="engineToggleBtn" class="pill-btn" type="button">
           <span id="engineDot" class="dot"></span>
           <span id="engineSummaryText">检测模型编排...</span>
@@ -135,15 +136,56 @@
       <section class="card">
         <div class="card-head">
           <span class="step-num">1</span>
-          <h2>导入音频或任意曲谱</h2>
+          <h2>选择歌曲与歌词</h2>
+        </div>
+        <div class="source-switch">
+          <button id="libraryMode" aria-pressed="true" type="button">搜索与素材库</button>
+          <button id="uploadMode" aria-pressed="false" type="button">上传音频 / 曲谱</button>
+        </div>
+        <div id="materialPanel">
+          <form id="searchForm">
+            <div class="search-row">
+              <select id="materialSource" aria-label="音乐来源"></select>
+              <input id="materialKeyword" type="text" maxlength="120" placeholder="歌名或歌手" aria-label="歌名或歌手" required>
+              <button type="submit" class="secondary accent-btn" id="searchBtn">搜索</button>
+            </div>
+            <p class="hint" id="searchStatus" role="status"></p>
+            <div id="materialResults"></div>
+          </form>
+          <div class="code-head mt">
+            <label for="materialSelect" id="libraryCount">本地素材</label>
+            <button class="chip-action subtle" id="refreshMaterials" type="button">刷新</button>
+          </div>
+          <select id="materialSelect" aria-label="本地素材"></select>
+          <div id="selectedMaterial" class="hidden">
+            <div id="materialInfo" class="hint"></div>
+            <audio id="materialAudio" controls preload="metadata" aria-label="素材试听"></audio>
+            <div class="code-head mt">
+              <label for="materialLyrics">歌词预览与编辑</label>
+              <button class="chip-action subtle hidden" id="fetchLyrics" type="button">补取歌词</button>
+              <button class="chip-action" id="sendLyrics" type="button">填入翻唱</button>
+            </div>
+            <div class="inline-pair" id="lyricsOptions">
+              <select id="lyricLanguage" aria-label="歌词语言">
+                <option value="original">仅原文</option><option value="chinese">仅中文</option><option value="both">保留双语</option>
+              </select>
+              <select id="lyricStructure" aria-label="歌词结构">
+                <option value="song">完整歌曲</option><option value="dj">DJ 分段</option><option value="preserve">保留标签</option>
+              </select>
+            </div>
+            <textarea id="materialLyrics" class="code-area" rows="6" placeholder="可粘贴分段歌词，留空按器乐处理"></textarea>
+            <div id="lyricStatus" class="hint" role="status"></div>
+          </div>
         </div>
         <form id="uploadForm" class="upload-form">
+          <div id="uploadPanel" class="hidden">
           <label class="dropzone" id="dropzone">
             <input id="fileInput" type="file" accept=".mp3,.wav,.flac,.m4a,.ogg,.aac,.mp4,.webm,.mid,.midi,.abc,.txt">
             <span class="drop-icon" aria-hidden="true">♫</span>
             <span class="drop-title" id="dropTitle">拖入或选择歌曲音频 / MIDI / ABC</span>
             <span class="drop-sub">支持 .mp3 .wav .flac .m4a .mid .abc（上限 64 MB）</span>
           </label>
+          </div>
 
           <div class="field mt">
             <span>音频扒谱引擎</span>
@@ -159,7 +201,8 @@
             <span>仅保留旋律并重新推导和弦（方便大跨度改风格）</span>
           </label>
 
-          <button id="uploadBtn" class="primary full" type="submit">开始扒谱并进入编配</button>
+          <button id="uploadBtn" class="primary full" type="submit" disabled>带入歌词并开始扒谱</button>
+          <p class="hint" id="importStatus" role="status"></p>
         </form>
       </section>
 
@@ -199,6 +242,7 @@
           <span class="meta-badge" id="arrangeSummaryBadge">准备就绪</span>
         </div>
 
+        <p id="currentTrack" class="hint"></p>
         <div id="styleGrid" class="style-grid"></div>
 
         <div class="divider"></div>
@@ -230,6 +274,7 @@
             <select id="transposeSelect">
               <option value="0">保持原调 (0)</option>
               <option value="auto_white">自动转白键调（最少黑键）</option>
+              <option value="keep" hidden>固定原调（0 半音）</option>
               <option value="-5">-5 半音</option>
               <option value="-4">-4 半音</option>
               <option value="-3">-3 半音</option>
@@ -251,6 +296,51 @@
             <button id="applyArrangeBtn" class="primary" type="button">更新编配</button>
           </div>
         </div>
+          <section class="contour-panel hidden" id="contourPanel" aria-label="旋律轮廓优先">
+            <div class="contour-head">
+              <label>八音移调
+                <select id="tileMode">
+                  <option value="interval">音程优先 · 整句移八度 + YuE2 局部改编</option>
+                  <option value="protect">通用移调 · 保主旋律</option>
+                  <option value="yue2_down">YuE2 整段降调 · 锁定走向</option>
+                  <option value="yue2">通用移调 + YuE2 局部复核</option>
+                  <option value="classic">原程序 · 轮廓优先</option>
+                </select>
+              </label>
+              <div class="gait-control" role="group" aria-label="星砖移动速度">
+                <button type="button" data-gait="run" aria-pressed="true">跑步 · 4.85 砖/秒</button>
+                <button type="button" data-gait="walk" aria-pressed="false">走路 · 1.43 砖/秒</button>
+              </div>
+            </div>
+            <p class="hint" id="tileDecision" role="status"></p>
+            <div id="downVariants" hidden>
+              <div class="contour-audition">
+                <button type="button" class="secondary" data-compare="strict">听保轮廓版</button>
+                <button type="button" class="secondary" data-export="strict.mid">保轮廓 MIDI</button>
+                <button type="button" class="secondary" data-compare="uniform">听等距移调</button>
+                <button type="button" class="secondary" data-export="uniform.mid">等距移调 MIDI</button>
+              </div>
+              <p class="hint" id="variantInfo">等距移调保留原音程。送到星砖的是八个白键版。</p>
+            </div>
+            <div class="contour-metrics" id="contourMetrics" aria-live="polite"></div>
+            <p class="hint" id="contourDetail"></p>
+            <details>
+              <summary>旧版与新版主旋律对比</summary>
+              <p class="hint">两版使用相同的节拍和音色。旧版逐音折叠八度，新版按整段旋律选音。大跳指相邻音高相差超过 7 个半音。重复动机统计节奏和音程相同的四音片段。</p>
+              <div class="contour-audition">
+                <button type="button" class="secondary" data-compare="legacy">听旧版主旋律</button>
+                <button type="button" class="secondary" data-compare="baseline" hidden>听复核前</button>
+                <button type="button" class="secondary" data-compare="lead">听新版主旋律</button>
+              </div>
+            </details>
+          </section>
+          <div class="tile-bridge">
+            <div>
+              <strong>星砖双轨 · C4 至 C5</strong>
+              <p id="tileInfo" class="hint">主旋律与伴奏仅使用 1 2 3 4 5 6 7 1′</p>
+            </div>
+            <button id="openTiles" class="primary" type="button" disabled>送到星砖排路线 ↗</button>
+          </div>
       </div>
 
       <!-- 暖纸吉卜力双轨钢琴卷帘与分轨试听 -->
@@ -282,24 +372,24 @@
               <span class="step-num apricot">3</span>
               <h2>导出乐谱、星砖直通与 YuE2 声学风格渲染</h2>
             </div>
-            <p class="hint">双轨 MIDI 与双谱表 MusicXML 可直接拖入「星砖」或 MuseScore；若在 5070 Ti 电脑上运行，可直接调用本地 YuE2 渲染风格化钢琴音频。</p>
+            <p class="hint">星砖包包含所选小节的双轨八音谱，可在星砖「导入整份乐谱」中打开。MIDI 和 MusicXML 保留当前编配音区。</p>
           </div>
           <div class="export-btns">
             <button class="primary" data-export="mid" type="button">双轨 MIDI (.mid)</button>
             <button class="secondary accent-btn" data-export="musicxml" type="button">双谱表 (.musicxml)</button>
             <button class="secondary" data-export="abc" type="button">主奏谱 (.abc)</button>
-            <button class="secondary" data-export="tile.json" type="button">星砖包 (.tile.json)</button>
+            <button class="secondary accent-btn" data-export="tile.json" type="button">星砖包 (.tile.json)</button>
           </div>
         </div>
 
         <div class="tabs">
-          <button class="tab active" data-tab="tabYue2" type="button">YuE2 声学转风格 / 转钢琴</button>
-          <button class="tab" data-tab="tabTile" type="button">星砖简谱与和弦直通</button>
+          <button class="tab active" data-tab="tabTile" type="button">星砖简谱与和弦</button>
           <button class="tab" data-tab="tabAbc" type="button">ABC 主奏谱在线微调</button>
+          <button class="tab" data-tab="tabYue2" type="button">YuE2 声学转风格 / 转钢琴</button>
         </div>
 
         <!-- Tab 1: YuE2 Orchestration Studio -->
-        <div id="tabYue2" class="tab-panel">
+        <div id="tabYue2" class="tab-panel hidden">
           <div class="yue2-grid">
             <div>
               <div class="code-head">
@@ -337,7 +427,7 @@
               <div class="code-head mt">
                 <span>歌词 / 段落结构标签（纯钢琴器乐保留 [Instrumental] 即可）</span>
               </div>
-              <textarea id="yue2LyricsBox" class="code-area" rows="3" placeholder="[Instrumental]">[Instrumental]</textarea>
+              <textarea id="yue2LyricsBox" class="code-area" rows="6" aria-label="翻唱歌词" placeholder="[Instrumental]">[Instrumental]</textarea>
 
               <div class="btn-row mt">
                 <button id="runYue2Btn" class="apricot-btn" type="button">发送至本地 YuE2 渲染风格音频</button>
@@ -368,7 +458,8 @@
         </div>
 
         <!-- Tab 2: Star Tile Jianpu & Chords -->
-        <div id="tabTile" class="tab-panel hidden">
+        <div id="tabTile" class="tab-panel">
+          <p class="hint">手填简谱每轨上限 512 个记号。长曲请用「送到星砖排路线」或导入星砖包，保留完整小节与时值。</p>
           <div class="dual-code">
             <div>
               <div class="code-head">
@@ -405,6 +496,6 @@
   </main>
 
   <div id="toast" class="toast hidden" role="status"></div>
-  <script type="module" src="/app.js"></script>
+  <script type="module" src="/app.js?v=transpose4"></script>
 </body>
 </html>

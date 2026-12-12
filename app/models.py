@@ -190,6 +190,7 @@ class ArrangedScore:
     notes: list[ArrangedNote]
     chords: list[ChordSpan]
     warnings: list[str] = field(default_factory=list)
+    tile_info: dict[str, Any] | None = None
 
     @property
     def bar_beats(self) -> float:
@@ -215,6 +216,7 @@ class ArrangedScore:
             "total_bars": len(self.bars),
             "rh_note_count": rh_count,
             "lh_note_count": lh_count,
+            **({"tile_info": self.tile_info} if self.tile_info is not None else {}),
             "bars": [b.to_dict() for b in self.bars],
             "sections": [s.to_dict() for s in self.sections],
             "notes": [n.to_dict() for n in self.notes],

@@ -67,6 +67,22 @@ class EngineManager:
     def _model_path(self) -> str:
         return self.config_store.get().sheetsage2_model_path.strip() or "m-a-p/SheetSage2"
 
+    def _local_runner(self) -> tuple[Path, Path] | None:
+        """Use an explicitly configured, isolated CUDA environment with local MERT weights."""
+        folder = os.getenv("SHEETSAGE2_LOCAL_DIR", "").strip()
+        cfg = self.config_store.get()
+        if not folder or cfg.sheetsage2_device not in ("auto", "cuda") or cfg.sheetsage2_dtype not in ("auto", "bf16"):
+            return None
+        root = (self.root_dir / folder).resolve()
+        if (self.root_dir / self._model_path()).resolve() != root / "models/sheet":
+            return None
+        python = root / ".venv" / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
+        script = root / "run_transcribe.py"
+        if all(p.is_file() for p in (python, script, root / "models/sheet/model.safetensors",
+                                     root / "models/mert/model.safetensors")):
+            return python, script
+        return None
+
     def weights_cached(self) -> bool:
         mp = self._model_path()
         local_p = Path(mp)
@@ -107,8 +123,9 @@ class EngineManager:
 
     def status(self) -> dict[str, Any]:
         cfg = self.config_store.get()
-        deps_ready = all(self._has_pkg(p) for p in ("torch", "transformers", "torchaudio", "huggingface_hub"))
-        cached = self.weights_cached()
+        isolated = self._local_runner() is not None
+        deps_ready = isolated or all(self._has_pkg(p) for p in ("torch", "transformers", "torchaudio", "huggingface_hub"))
+        cached = isolated or self.weights_cached()
         ffmpeg_bin = find_ffmpeg(cfg.ffmpeg_path)
         hw = self.hardware_info()
         return {
@@ -116,7 +133,8 @@ class EngineManager:
             "deps_installed": deps_ready,
             "weights_cached": cached,
             "model_loaded": self._model is not None,
-            "device": self._device or hw["device"],
+            "device": "cuda · 独立环境" if isolated else self._device or hw["device"],
+            "isolated": isolated,
             "gpu_name": hw["gpu_name"],
             "vram_gb": hw["vram_gb"],
             "platform": hw["platform"],
@@ -277,6 +295,24 @@ class EngineManager:
     ) -> LeadSheetDoc:
         out_dir = job_dir / "sheetsage2_out"
         out_dir.mkdir(parents=True, exist_ok=True)
+        runner = self._local_runner()
+        if runner:
+            python, script = runner
+            cmd = [str(python), str(script), str(audio_path.resolve()), str(out_dir.resolve())]
+            if melody_only:
+                cmd.append("--melody-only")
+            with self._lock, (out_dir / "run.log").open("wb") as log:
+                proc = subprocess.run(
+                    cmd, cwd=script.parent, env=dict(os.environ, PYTHONUTF8="1", HF_HUB_OFFLINE="1",
+                                                     HF_HOME=str(self.hf_home.resolve())),
+                    stdout=log, stderr=subprocess.STDOUT, timeout=600,
+                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                )
+            if proc.returncode:
+                raise RuntimeError("本地 SheetSage2 运行失败，详见任务目录下的 sheetsage2_out/run.log")
+            doc = merge_sheetsage2_result({}, out_dir, title_hint=title_hint)
+            doc.engine_used = "SheetSage2 (CUDA/bf16)"
+            return doc
         model, device = self.load_model()
         _, dtype = self._resolve_device_and_dtype(device)
 

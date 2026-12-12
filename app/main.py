@@ -11,7 +11,7 @@ import uuid
 
 from fastapi import FastAPI, File, Form, HTTPException, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, Response
+from fastapi.responses import FileResponse, Response, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
@@ -20,17 +20,25 @@ from .config import ConfigStore, OrchestrationConfig, load_dotenv_file
 from .demos import DEMO_SONGS
 from .exporters import (
     export_arranged_abc,
-    export_dual_track_midi,
+    export_dual_track_midi, export_down_midi,
     export_piano_musicxml,
     export_star_tile_payload,
 )
 from .models import LeadSheetDoc
+from .tile_review import LOCK as tile_gpu_lock, ReviewError, cached_review
+from .tile_import import TileInput, TileMode
+from .tile_arrangement import Gait
+from .tile_pipeline import tile_pipeline_router
+from .materials import router as materials_router, material_audio
 from .parsers import parse_abc_to_doc, parse_midi_bytes_to_doc, synthesize_abc_from_doc
 from .transcriber import EngineManager, transcribe_audio_local_dsp
 from .yue2_runner import YuE2Orchestrator
 
 ROOT_DIR = Path(__file__).resolve().parents[1]
 load_dotenv_file(ROOT_DIR)
+# Windows can associate .js with text/plain, which browsers reject for ES modules.
+mimetypes.add_type("text/javascript", ".js")
+mimetypes.add_type("text/css", ".css")
 
 DATA_DIR = Path(os.environ.get("DATA_DIR", str(ROOT_DIR / "data")))
 CACHE_DIR = Path(os.environ.get("CACHE_DIR", str(ROOT_DIR / ".cache")))
@@ -49,25 +57,51 @@ app = FastAPI(
     version="0.2.0",
     description="本地 SheetSage2 扒谱 + 多风格双手钢琴符号编配 + YuE2 声学风格翻唱统一编排服务",
 )
+app.include_router(materials_router)
 
-# 允许本地星砖编排器及开发端口跨域调用
+# 允许本地音乐地砖编排编辑器及开发端口跨域调用
+LOCAL_ORIGINS = [
+    "http://127.0.0.1:4173",
+    "http://localhost:4173",
+    "http://127.0.0.1:4174",
+    "http://localhost:4174",
+    "http://127.0.0.1:4176",
+    "http://localhost:4176",
+    "http://127.0.0.1:9000",
+]
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=[
-        "http://127.0.0.1:4173",
-        "http://localhost:4173",
-        "http://127.0.0.1:4174",
-        "http://127.0.0.1:4176",
-        "http://localhost:4176",
-        "http://127.0.0.1:9000",
-    ],
+    allow_origins=LOCAL_ORIGINS,
     allow_methods=["*"],
     allow_headers=["*"],
 )
 
 
+@app.exception_handler(ReviewError)
+async def review_error(request, exc):
+    return JSONResponse(status_code=409, content={"detail": str(exc)})
+
+
+def run_review(*args, **kwargs):
+    return cached_review(*args, **kwargs, run=True, busy=bool(yue2_mgr.status()["active_renders"]))
+
+
+@app.post("/api/tiles/transpose")
+def transpose_tiles(req: TileInput):
+    try:
+        doc = req.document()
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from exc
+    arranged = arrange_lead_sheet(doc, style="star_tile", gait=req.gait, tile_mode=req.tile_mode,
+                                  transpose="auto" if req.transpose is None else ("keep" if req.transpose==0 else req.transpose),
+                                  reviewer=run_review)
+    return export_star_tile_payload(doc, arranged)
+
+
 class ArrangeRequest(BaseModel):
+    tile_mode: TileMode = "protect"
     style: str = "pop_ballad"
+    gait: Gait = "run"
     melody_source: str = "auto"
     start_bar: int = 1
     end_bar: int | None = None
@@ -77,6 +111,7 @@ class ArrangeRequest(BaseModel):
 
 class AbcImportRequest(BaseModel):
     abc: str
+    gait: Gait = "run"
     title: str = ""
     style: str = "pop_ballad"
 
@@ -130,17 +165,24 @@ def _save_job(doc: LeadSheetDoc, job_id: str | None = None) -> tuple[str, Path]:
     return jid, jdir
 
 
+app.include_router(tile_pipeline_router(ROOT_DIR, JOBS_DIR, engine_mgr, yue2_mgr, _save_job, LOCAL_ORIGINS))
+
+
 def _load_job_doc(job_id: str) -> tuple[LeadSheetDoc, Path]:
     jdir = _safe_job_dir(job_id)
     raw = json.loads((jdir / "doc.json").read_text(encoding="utf-8"))
     return LeadSheetDoc.from_dict(raw), jdir
 
 
-def _build_job_bundle(job_id: str, doc: LeadSheetDoc, req: ArrangeRequest | None = None) -> dict[str, Any]:
+def _build_job_bundle(job_id: str, doc: LeadSheetDoc, req: ArrangeRequest | None = None,
+                      *, allow_review=False) -> dict[str, Any]:
     r = req or ArrangeRequest()
     arranged = arrange_lead_sheet(
         doc,
         style=r.style,
+        gait=r.gait,
+        tile_mode=r.tile_mode,
+        reviewer=run_review if allow_review else cached_review,
         melody_source=r.melody_source,
         start_bar=r.start_bar,
         end_bar=r.end_bar,
@@ -152,6 +194,7 @@ def _build_job_bundle(job_id: str, doc: LeadSheetDoc, req: ArrangeRequest | None
         "job_id": job_id,
         "lead_sheet": doc.to_dict(),
         "arranged": arranged.to_dict(),
+        "settings": r.model_dump(),
         "tile_bridge": tile_payload,
         "has_audio": doc.audio_filename is not None,
         "yue2_renders": yue2_mgr.list_renders(job_id),
@@ -169,12 +212,17 @@ def _transcribe_audio_file(audio_path: Path, job_dir: Path, title_hint: str, eng
     st = engine_mgr.status()
     use_ss2 = engine == "sheetsage2" or (engine == "auto" and st["deps_installed"] and st["weights_cached"])
     if use_ss2:
-        return engine_mgr.transcribe_sheetsage2(
-            audio_path,
-            job_dir,
-            title_hint=title_hint,
-            melody_only=melody_only,
-        )
+        if not tile_gpu_lock.acquire(blocking=False):
+            raise HTTPException(409, "正在处理音乐地砖任务，请稍后再扒谱。")
+        try:
+            return engine_mgr.transcribe_sheetsage2(
+                audio_path,
+                job_dir,
+                title_hint=title_hint,
+                melody_only=melody_only,
+            )
+        finally:
+            tile_gpu_lock.release()
     doc = transcribe_audio_local_dsp(
         audio_path,
         title_hint=title_hint,
@@ -256,7 +304,7 @@ def unload_engine():
 # --- Demo, Import & Transcription ---
 
 @app.post("/api/demos/{demo_id}")
-def load_demo_song(demo_id: str, style: str = "pop_ballad"):
+def load_demo_song(demo_id: str, style: str = "pop_ballad", gait: Gait = "run"):
     demo = next((d for d in DEMO_SONGS if d["id"] == demo_id), None)
     if not demo:
         raise HTTPException(status_code=404, detail="未找到指定的示例曲目")
@@ -267,7 +315,7 @@ def load_demo_song(demo_id: str, style: str = "pop_ballad"):
         engine_used="内置多声部主奏谱示例",
     )
     job_id, _ = _save_job(doc)
-    return _build_job_bundle(job_id, doc, ArrangeRequest(style=style))
+    return _build_job_bundle(job_id, doc, ArrangeRequest(style=style, gait=gait))
 
 
 @app.post("/api/import-abc")
@@ -279,7 +327,7 @@ def import_abc_score(req: AbcImportRequest):
     except Exception as exc:
         raise HTTPException(status_code=400, detail=f"ABC 解析失败：{exc}") from exc
     job_id, _ = _save_job(doc)
-    return _build_job_bundle(job_id, doc, ArrangeRequest(style=req.style))
+    return _build_job_bundle(job_id, doc, ArrangeRequest(style=req.style, gait=req.gait))
 
 
 @app.post("/api/transcribe")
@@ -288,6 +336,7 @@ async def transcribe_upload(
     engine: str = Form("auto"),
     style: str = Form("pop_ballad"),
     melody_only: bool = Form(False),
+    gait: Gait = Form("run"),
 ):
     filename = Path(file.filename or "upload.bin").name
     ext = Path(filename).suffix.lower()
@@ -324,7 +373,31 @@ async def transcribe_upload(
         raise HTTPException(status_code=400, detail=f"解析失败：{exc}") from exc
 
     _save_job(doc, job_id=job_id)
-    return _build_job_bundle(job_id, doc, ArrangeRequest(style=style))
+    return _build_job_bundle(job_id, doc, ArrangeRequest(style=style, gait=gait))
+
+
+@app.post("/api/materials/{key}/arrange")
+def arrange_material(key: str, engine: str = "auto", style: str = "pop_ballad", melody_only: bool = False,
+                     gait: Gait = "run"):
+    """Use the server-side file directly, without a browser download/re-upload."""
+    import shutil
+    path, meta = material_audio(key)
+    if engine not in {"auto", "sheetsage2", "dsp"} or style not in STYLE_PRESETS:
+        raise HTTPException(400, "请选择有效的扒谱引擎和编配风格。")
+    job_id = uuid.uuid4().hex[:12]
+    job_dir = JOBS_DIR / job_id
+    job_dir.mkdir(parents=True)
+    audio = job_dir / ("source" + path.suffix.lower())
+    try:
+        shutil.copyfile(path, audio)
+        doc = _transcribe_audio_file(audio, job_dir, meta.get("title") or path.stem, engine, melody_only)
+        doc.audio_filename = audio.name
+        _save_job(doc, job_id)
+        return _build_job_bundle(job_id, doc, ArrangeRequest(style=style, gait=gait))
+    except HTTPException:
+        raise
+    except Exception as exc:
+        raise HTTPException(400, f"素材扒谱失败：{exc}") from exc
 
 
 @app.post("/api/pipeline/audio-to-piano")
@@ -336,17 +409,19 @@ async def one_stop_audio_to_piano(
     start_bar: int = Form(1),
     end_bar: int | None = Form(None),
     transpose: str = Form("0"),
+    gait: Gait = Form("run"),
     trigger_yue2: bool = Form(False),
     yue2_style_prompt: str = Form(""),
     yue2_cot: str = Form("melody"),
     yue2_seed: int = Form(42),
 ):
     """One-stop orchestration endpoint: Audio -> SheetSage2 -> Symbolic Piano Arrangement (+ optional YuE2 render)."""
-    bundle = await transcribe_upload(file=file, engine=engine, style=style, melody_only=(yue2_cot == "melody"))
+    bundle = await transcribe_upload(file=file, engine=engine, style=style, melody_only=(yue2_cot == "melody"), gait=gait)
     job_id = bundle["job_id"]
     tr_val: int | str = transpose if transpose in ("auto_white", "auto") else int(transpose or 0)
     arr_req = ArrangeRequest(
         style=style,
+        gait=gait,
         melody_source=melody_source,
         start_bar=start_bar,
         end_bar=end_bar,
@@ -366,16 +441,28 @@ async def one_stop_audio_to_piano(
 # --- Job Arrangement, ABC Edit & Audio ---
 
 @app.get("/api/jobs/{job_id}")
-def get_job(job_id: str, style: str = "pop_ballad"):
-    doc, _ = _load_job_doc(job_id)
+def get_job(job_id: str, style: str = "pop_ballad", restore: bool = False):
+    doc, jdir = _load_job_doc(job_id)
+    if restore:
+        saved = _saved_settings(jdir)
+        if saved:
+            try:
+                return _build_job_bundle(job_id, doc, ArrangeRequest(**saved))
+            except ReviewError as exc:
+                if saved["tile_mode"] not in ("yue2", "yue2_down","interval"):
+                    raise
+                saved["tile_mode"] = "protect"
+                doc.warnings.append(f"{exc} 当前预览为程序版。")
+                return _build_job_bundle(job_id, doc, ArrangeRequest(**saved))
     return _build_job_bundle(job_id, doc, ArrangeRequest(style=style))
 
 
 @app.post("/api/jobs/{job_id}/arrange")
 def arrange_job(job_id: str, req: ArrangeRequest):
     doc, jdir = _load_job_doc(job_id)
+    result = _build_job_bundle(job_id, doc, req, allow_review=True)
     (jdir / "last_arrange.json").write_text(req.model_dump_json(indent=2), encoding="utf-8")
-    return _build_job_bundle(job_id, doc, req)
+    return result
 
 
 @app.post("/api/jobs/{job_id}/update-abc")
@@ -392,7 +479,7 @@ def update_job_abc(job_id: str, req: AbcImportRequest):
         raise HTTPException(status_code=400, detail=f"ABC 解析错误：{exc}") from exc
     new_doc.audio_filename = old_doc.audio_filename
     _save_job(new_doc, job_id=job_id)
-    return _build_job_bundle(job_id, new_doc, ArrangeRequest(style=req.style))
+    return _build_job_bundle(job_id, new_doc, ArrangeRequest(style=req.style, gait=req.gait))
 
 
 @app.get("/api/jobs/{job_id}/audio")
@@ -411,6 +498,8 @@ def get_job_audio(job_id: str):
 
 @app.post("/api/jobs/{job_id}/yue2/generate")
 def generate_yue2_cover(job_id: str, req: YuE2GenerateRequest):
+    if tile_gpu_lock.locked():
+        raise HTTPException(409, "正在处理音乐地砖任务，请稍后再渲染。")
     doc, jdir = _load_job_doc(job_id)
     if req.abc_override and req.abc_override.strip():
         abc_text = req.abc_override.strip()
@@ -468,7 +557,8 @@ def get_yue2_render_audio(job_id: str, render_id: str):
 
 
 @app.post("/api/jobs/{job_id}/yue2/retranscribe/{render_id}")
-def retranscribe_yue2_render(job_id: str, render_id: str, engine: str = "auto", style: str = "pop_ballad"):
+def retranscribe_yue2_render(job_id: str, render_id: str, engine: str = "auto", style: str = "pop_ballad",
+                            gait: Gait = "run"):
     """Feed a YuE2-generated piano/style cover audio back through SheetSage2/DSP as a new job."""
     parent_doc, _ = _load_job_doc(job_id)
     audio_path = yue2_mgr.get_audio_path(job_id, render_id)
@@ -490,10 +580,20 @@ def retranscribe_yue2_render(job_id: str, render_id: str, engine: str = "auto", 
     )
     new_doc.audio_filename = copied.name
     _save_job(new_doc, job_id=new_job_id)
-    return _build_job_bundle(new_job_id, new_doc, ArrangeRequest(style=style))
+    return _build_job_bundle(new_job_id, new_doc, ArrangeRequest(style=style, gait=gait))
 
 
 # --- Exporters & Star Tile Bridge ---
+
+def _saved_settings(jdir: Path) -> dict[str, Any]:
+    try:
+        saved = ArrangeRequest.model_validate_json((jdir / "last_arrange.json").read_text(encoding="utf-8"))
+        if saved.style == "star_tile" and "tile_mode" not in saved.model_fields_set:
+            saved.tile_mode = "classic"
+        return saved.model_dump()
+    except (OSError, ValueError):
+        return {}
+
 
 def _resolve_export_arrangement(
     job_id: str,
@@ -503,17 +603,14 @@ def _resolve_export_arrangement(
     end_bar: int | None,
     transpose: str | None,
     bpm: float | None,
+    gait: Gait | None = None,
+    tile_mode: TileMode | None = None,
 ):
     doc, jdir = _load_job_doc(job_id)
-    saved: dict[str, Any] = {}
-    if (jdir / "last_arrange.json").exists():
-        try:
-            saved = json.loads((jdir / "last_arrange.json").read_text(encoding="utf-8"))
-        except Exception:
-            saved = {}
+    saved = _saved_settings(jdir)
 
     tr_val: int | str = transpose if transpose is not None else saved.get("transpose", 0)
-    if isinstance(tr_val, str) and tr_val not in ("auto_white", "auto"):
+    if isinstance(tr_val, str) and tr_val not in ("auto_white", "auto", "keep"):
         try:
             tr_val = int(tr_val)
         except ValueError:
@@ -522,6 +619,8 @@ def _resolve_export_arrangement(
     arranged = arrange_lead_sheet(
         doc,
         style=style or saved.get("style", "pop_ballad"),
+        gait=gait or saved.get("gait", "run"),
+        tile_mode=tile_mode or saved.get("tile_mode", "protect"),
         melody_source=melody_source or saved.get("melody_source", "auto"),
         start_bar=start_bar if start_bar is not None else int(saved.get("start_bar", 1)),
         end_bar=end_bar if end_bar is not None else saved.get("end_bar"),
@@ -540,8 +639,10 @@ def get_tile_payload(
     end_bar: int | None = None,
     transpose: str | None = None,
     bpm: float | None = None,
+    gait: Gait | None = None,
+    tile_mode: TileMode | None = None,
 ):
-    doc, arranged = _resolve_export_arrangement(job_id, style, melody_source, start_bar, end_bar, transpose, bpm)
+    doc, arranged = _resolve_export_arrangement(job_id, style, melody_source, start_bar, end_bar, transpose, bpm, gait, tile_mode)
     return export_star_tile_payload(doc, arranged)
 
 
@@ -555,8 +656,10 @@ def export_file(
     end_bar: int | None = None,
     transpose: str | None = None,
     bpm: float | None = None,
+    gait: Gait | None = None,
+    tile_mode: TileMode | None = None,
 ):
-    doc, arranged = _resolve_export_arrangement(job_id, style, melody_source, start_bar, end_bar, transpose, bpm)
+    doc, arranged = _resolve_export_arrangement(job_id, style, melody_source, start_bar, end_bar, transpose, bpm, gait, tile_mode)
     safe_title = re.sub(r'[\\/:*?"<>|]+', "_", arranged.title).strip() or "score"
     bar_tag = f"_bars{arranged.start_bar}-{arranged.end_bar}"
     base_name = f"{safe_title}_{arranged.style}{bar_tag}"
@@ -566,6 +669,11 @@ def export_file(
         return {"Content-Disposition": f"attachment; filename=\"score.{ext}\"; filename*=UTF-8''{quoted}"}
 
     low_fmt = fmt.lower()
+    if low_fmt in ("strict.mid","uniform.mid"):
+        if low_fmt.split(".")[0] not in (arranged.tile_info or {}).get("protection",{}):
+            raise HTTPException(400,"当前模式没有该版本的主旋律。")
+        return Response(content=export_down_midi(arranged,low_fmt.split(".")[0]),
+                        media_type="audio/midi",headers=content_disp(low_fmt))
     if low_fmt in ("mid", "midi"):
         data = export_dual_track_midi(arranged)
         return Response(content=data, media_type="audio/midi", headers=content_disp("mid"))

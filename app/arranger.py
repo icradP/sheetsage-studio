@@ -4,7 +4,9 @@ import math
 from typing import Any
 
 from .models import ArrangedNote, ArrangedScore, BarInfo, ChordSpan, LeadSheetDoc, SectionSpan, SymbolicNote
-from .theory import FLAT_PREF_TONICS, WHITE_PCS, best_white_key_transpose, parse_chord_symbol, pc_name, transpose_chord, transpose_key
+from .tile_arrangement import Gait, arrange_tiles, _prepare
+from .tile_fidelity import MODES, choose_shift
+from .theory import FLAT_PREF_TONICS, best_white_key_transpose, parse_chord_symbol, pc_name, transpose_chord, transpose_key
 
 STYLE_PRESETS: dict[str, dict[str, str]] = {
     "pop_ballad": {
@@ -34,7 +36,7 @@ STYLE_PRESETS: dict[str, dict[str, str]] = {
     },
     "star_tile": {
         "label": "星砖双轨优化",
-        "desc": "自动对齐 C4–C5 自然白键音域、过滤极密碎音并生成不抢拍的物理友好副轨，适配 4×4 跑砖地图。",
+        "desc": "优先保留旋律起伏和重复乐句，在 C4–C5 八个白键上按步速、砖距和延音安排伴奏。",
         "yue2_prompt": "Clean two-voice diatonic piano duet in C major middle register, clear melodic attacks and balanced accompaniment",
     },
 }
@@ -42,15 +44,6 @@ STYLE_PRESETS: dict[str, dict[str, str]] = {
 
 def list_styles() -> list[dict[str, str]]:
     return [{"id": k, **v} for k, v in STYLE_PRESETS.items()]
-
-
-def _snap_to_white_midi(midi: int) -> int:
-    pc = midi % 12
-    if pc in WHITE_PCS:
-        return midi
-    # Snap black key to nearest natural tone (preferring step down for #1/#4/#6, step up for b3/b7)
-    snap_offset = {1: -1, 3: 1, 6: -1, 8: -1, 10: 1}
-    return midi + snap_offset.get(pc, -1)
 
 
 def _fold_into_range(midi: int, low: int, high: int) -> int:
@@ -182,6 +175,9 @@ def arrange_lead_sheet(
     end_bar: int | None = None,
     transpose: int | str = 0,
     bpm_override: float | None = None,
+    gait: Gait = "run",
+    tile_mode: str = "protect",
+    reviewer=None,
 ) -> ArrangedScore:
     if style not in STYLE_PRESETS:
         style = "pop_ballad"
@@ -219,29 +215,6 @@ def arrange_lead_sheet(
                 )
             )
 
-    # Compute semitone shift
-    if transpose == "auto_white" or (style == "star_tile" and transpose in (0, "0", "auto", "auto_white")):
-        semi_shift = best_white_key_transpose(mel_raw, chords_raw)
-        if semi_shift != 0 and style == "star_tile" and transpose in (0, "0"):
-            warnings.append(f"星砖模式已自动移调 {semi_shift:+d} 半音以对齐自然白键。")
-    else:
-        try:
-            semi_shift = max(-12, min(12, int(transpose)))
-        except (TypeError, ValueError):
-            semi_shift = 0
-
-    new_key_str, new_tonic_pc, _ = transpose_key(doc.key, semi_shift)
-    prefer_flat = new_tonic_pc in FLAT_PREF_TONICS
-
-    chords: list[ChordSpan] = [transpose_chord(c, semi_shift, prefer_flat=prefer_flat) for c in chords_raw]
-    if not chords:
-        fallback_c = parse_chord_symbol(new_key_str, 0.0, slice_beats)
-        if fallback_c:
-            chords = [fallback_c]
-
-    if style == "jazz_lounge":
-        chords = [_reharmonize_jazz_chord(c, new_tonic_pc) for c in chords]
-
     # Slice bars and sections relative to start_bar
     bars: list[BarInfo] = []
     for idx, orig_b in enumerate(doc.bars[s_bar - 1 : e_bar]):
@@ -270,10 +243,53 @@ def arrange_lead_sheet(
             )
         )
 
+    protect = style == "star_tile" and tile_mode in MODES
+    down_result = None
+    if style == "star_tile" and tile_mode in ("yue2_down", "interval"):
+        from .tile_down import arrange_down
+        from .tile_interval import arrange_interval
+        manual = None
+        if transpose not in (0,"0","auto","auto_white"):
+            try:
+                limit = 0 if tile_mode=="yue2_down" else 12
+                manual = 0 if transpose=="keep" else max(-12,min(limit,int(transpose)))
+            except (ValueError, TypeError):
+                manual = None
+        arrange_line = arrange_down if tile_mode=="yue2_down" else arrange_interval
+        semi_shift, path, audit = arrange_line(
+            _prepare(mel_raw, bars[-1].end_beat, preserve_time=True),
+            sections, bars, bpm, manual, reviewer)
+        down_result = path, audit
+    elif transpose == "auto_white" or (style == "star_tile" and transpose in (0, "0", "auto")):
+        if protect:
+            semi_shift = choose_shift(_prepare(mel_raw, bars[-1].end_beat, preserve_time=True), chords_raw, sections,
+                                      doc.key_tonic_pc, doc.key_mode, bpm, gait)
+        else:
+            semi_shift = best_white_key_transpose(mel_raw, chords_raw)
+        if semi_shift != 0 and style == "star_tile" and transpose in (0, "0"):
+            warnings.append(f"星砖模式已自动移调 {semi_shift:+d} 半音以对齐自然白键。")
+    elif transpose == "keep":
+        semi_shift = 0
+    else:
+        try:
+            semi_shift = max(-12, min(12, int(transpose)))
+        except (TypeError, ValueError):
+            semi_shift = 0
+
+    new_key_str, new_tonic_pc, _ = transpose_key(doc.key, semi_shift)
+    prefer_flat = new_tonic_pc in FLAT_PREF_TONICS
+    chords: list[ChordSpan] = [transpose_chord(c, semi_shift, prefer_flat=prefer_flat) for c in chords_raw]
+    if not chords:
+        fallback_c = parse_chord_symbol(new_key_str, 0.0, slice_beats)
+        if fallback_c:
+            chords = [fallback_c]
+    if style == "jazz_lounge":
+        chords = [_reharmonize_jazz_chord(c, new_tonic_pc) for c in chords]
+
     # Register calibration for Right Hand melody so RH and LH sit in clear registers
     transposed_mel = [
         SymbolicNote(
-            midi=max(24, min(104, n.midi + semi_shift)),
+            midi=n.midi + semi_shift if protect else max(24, min(104, n.midi + semi_shift)),
             beat=n.beat,
             duration=n.duration,
             velocity=n.velocity,
@@ -299,8 +315,15 @@ def arrange_lead_sheet(
             elif avg_midi > 81:
                 octave_lift = -12
 
-    rh_notes = _build_right_hand(transposed_mel, chords, octave_lift, style, sections)
-    lh_notes = _build_left_hand(chords, rh_notes, bars, style, slice_beats)
+    tile_info = None
+    if style == "star_tile":
+        rh_notes, lh_notes, tile_info = arrange_tiles(transposed_mel, chords, bars, sections, bpm, gait,
+                                                      tile_mode=tile_mode, shift=semi_shift, reviewer=reviewer,
+                                                      down_result=down_result)
+        tile_info.update(source_key=doc.key, target_key=new_key_str)
+    else:
+        rh_notes = _build_right_hand(transposed_mel, chords, octave_lift, style, sections)
+        lh_notes = _build_left_hand(chords, rh_notes, bars, style, slice_beats)
 
     all_notes = sorted(rh_notes + lh_notes, key=lambda n: (n.beat, n.hand, n.midi))
 
@@ -320,6 +343,7 @@ def arrange_lead_sheet(
         bars=bars,
         sections=sections,
         notes=all_notes,
+        tile_info=tile_info,
         chords=chords,
         warnings=warnings,
     )
@@ -348,24 +372,6 @@ def _build_right_hand(
 ) -> list[ArrangedNote]:
     out: list[ArrangedNote] = []
     if not mel_notes:
-        return out
-
-    if style == "star_tile":
-        # Deduplicate ultra-dense < 0.25 beat grace notes & fold strictly into C4..C5 (60..72) natural white keys
-        by_slot: dict[int, SymbolicNote] = {}
-        for n in mel_notes:
-            slot = int(round(n.beat * 4.0))  # 1/16 beat grid
-            if slot not in by_slot or n.midi >= by_slot[slot].midi:
-                by_slot[slot] = n
-        slots = sorted(by_slot.keys())
-        for idx, slot in enumerate(slots):
-            n = by_slot[slot]
-            beat = slot * 0.25
-            max_span = ((slots[idx + 1] - slot) * 0.25) if idx + 1 < len(slots) else n.duration
-            dur = max(0.25, min(max_span, round(n.duration * 4.0) * 0.25))
-            white_m = _snap_to_white_midi(n.midi)
-            folded_m = _fold_into_range(white_m, 60, 72)
-            out.append(ArrangedNote(midi=folded_m, beat=beat, duration=dur, velocity=88, hand=0, role="lead"))
         return out
 
     # Normal piano right-hand styles: monophonic top-line cleanup + expressive harmonic double-stops
@@ -426,9 +432,6 @@ def _build_left_hand(
     lh: list[ArrangedNote] = []
     if not chords:
         return lh
-
-    if style == "star_tile":
-        return _build_star_tile_backing(chords, rh_notes, bars)
 
     if style == "music_box":
         for c in chords:
@@ -601,72 +604,4 @@ def _build_left_hand(
                             lh.append(ArrangedNote(midi=sm, beat=sb, duration=s_dur, velocity=58, hand=1, role="chord"))
         return lh
 
-    return lh
-
-
-def _build_star_tile_backing(
-    chords: list[ChordSpan],
-    rh_notes: list[ArrangedNote],
-    bars: list[BarInfo],
-) -> list[ArrangedNote]:
-    """Generate a single-line C4..C5 white-key accompaniment tailored for 4x4 physical tile routes."""
-    lh: list[ArrangedNote] = []
-    if not bars or not chords:
-        return lh
-
-    rh_by_half: dict[int, ArrangedNote] = {}
-    for n in rh_notes:
-        rh_by_half[int(round(n.beat * 2.0))] = n
-
-    for bar in bars:
-        step = 1.0  # Quarter-note pulse keeps physical tile spacing generous (>= 10 subcells at default speed)
-        cur = bar.start_beat
-        k = 0
-        while cur < bar.end_beat - 1e-4:
-            c = _chord_at_beat(chords, cur)
-            if not c:
-                cur += step
-                k += 1
-                continue
-            lead_now = rh_by_half.get(int(round(cur * 2.0)))
-            lead_half = rh_by_half.get(int(round((cur + 0.5) * 2.0)))
-
-            # Avoid overcrowding fast eighth-note melody runs: only place harmony on strong beat or under sustained/resting melody
-            if lead_half is not None and (cur - bar.start_beat) > 0.05:
-                cur += step
-                k += 1
-                continue
-
-            white_tones = []
-            for t in c.tones[:3]:
-                wm = _snap_to_white_midi(60 + (t % 12))
-                folded = _fold_into_range(wm, 60, 72)
-                if folded not in white_tones:
-                    white_tones.append(folded)
-            if not white_tones:
-                white_tones = [60]
-
-            if lead_now is not None:
-                # Pick a complementary chord tone (e.g. a third/sixth away, avoiding unison unless only option)
-                distinct = [m for m in white_tones if m != lead_now.midi]
-                pick = distinct[k % len(distinct)] if distinct else white_tones[0]
-                if pick == lead_now.midi:
-                    cur += step
-                    k += 1
-                    continue
-            else:
-                pick = white_tones[k % len(white_tones)]
-
-            lh.append(
-                ArrangedNote(
-                    midi=pick,
-                    beat=cur,
-                    duration=min(step, bar.end_beat - cur),
-                    velocity=68,
-                    hand=1,
-                    role="arpeggio",
-                )
-            )
-            cur += step
-            k += 1
     return lh
