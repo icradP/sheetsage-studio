@@ -6,8 +6,34 @@ import inspect
 import json
 import math
 from pathlib import Path
+import re
 import sys
 import traceback
+
+
+def normalize_sections(abc: str) -> str:
+    """Translate SheetSage2 silence markers on the YuE2 input copy only.
+
+    Even a section labelled silence can contain pickup notes. Keep its bars,
+    rests, and both voices intact.
+    """
+    labels = list(re.finditer(r"(?m)^% ([^\r\n]+)", abc))
+    changes = []
+    for index, label in enumerate(labels):
+        if label[1].strip().lower() != "silence":
+            continue
+        if len(labels) == 1:
+            name = "instrumental"
+        elif index == 0:
+            name = "intro"
+        elif index == len(labels) - 1:
+            name = "outro"
+        else:
+            name = "interlude"
+        changes.append((label, name))
+    for label, name in reversed(changes):
+        abc = abc[:label.start(1)] + name + abc[label.end(1):]
+    return abc
 
 
 def prepare(root: Path, abc: str, style: str, seed: int) -> tuple[dict, dict]:
@@ -16,7 +42,7 @@ def prepare(root: Path, abc: str, style: str, seed: int) -> tuple[dict, dict]:
     from instrumental import lyric_tags, validate_request
     from instrumentalize import convert_score
 
-    score, checks = convert_score(abc, overlap="vocal", keep_chords=False)
+    score, checks = convert_score(normalize_sections(abc), overlap="vocal", keep_chords=False)
     request = dict(id="tiles", abc=score, style=style, seed=seed,
                    cot="melody", lyrics=lyric_tags(score))
     validate_request(request)

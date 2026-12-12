@@ -16,9 +16,10 @@ from fastapi import APIRouter, File, Form, HTTPException, Request, UploadFile
 from fastapi.responses import FileResponse
 
 from .arranger import arrange_lead_sheet
-from .exporters import export_star_tile_payload
+from .exporters import export_original_score, export_star_tile_payload
 from .materials import material_audio
 from .media_worker import AUDIO_EXTENSIONS, MAX_BYTES
+from .models import LeadSheetDoc
 from .tile_arrangement import Gait
 from .tile_review import LOCK as gpu_lock
 
@@ -59,7 +60,7 @@ def _render(folder, runtime, abc, style, seed, hf_home):
     audio = folder / "source.flac"
     if proc.returncode or not audio.is_file() or not audio.stat().st_size:
         if proc.returncode == 3:
-            raise RuntimeError("原谱无法转换为 YuE2 器乐谱，可直接导入第一次扒谱结果。")
+            raise RuntimeError("原谱无法转换为 YuE2 器乐谱，请调整片段范围或选择原曲直接扒谱。")
         if proc.returncode == 4:
             raise RuntimeError("已达 YuE2 生成长度上限，请截取更短的乐段再试。")
         if proc.returncode == 5:
@@ -127,7 +128,7 @@ def tile_pipeline_router(base, jobs, engine, yue, save_job, local_origins):
         else:
             detail = "SheetSage2 与 YuE2 本地环境已就绪。"
         return dict(ready=sheet and instrumental, sheetsage_ready=sheet, yue2_ready=instrumental,
-                    busy=busy, detail=detail)
+                    busy=busy, detail=detail, original_score=True)
 
     def update(**changes):
         with state_lock:
@@ -145,7 +146,7 @@ def tile_pipeline_router(base, jobs, engine, yue, save_job, local_origins):
         save_job(doc, audio.parent.name)
         return doc
 
-    def run(audio, title, mode, style, gait, seed):
+    def run(audio, title, mode, style, gait, seed, output):
         try:
             task = audio.parent.name
             url = f"{PREFIX}/{task}"
@@ -166,6 +167,16 @@ def tile_pipeline_router(base, jobs, engine, yue, save_job, local_origins):
                 update(stage="retranscribe", progress=76, audio_url=url + "/audio",
                        message="SheetSage2 正在重新识别器乐版")
                 doc = transcribe(audio, title + " · 器乐版")
+            if output == "original":
+                # Save the unrounded result beside the final recording. Never use
+                # the first transcription in place of a missing instrumental one.
+                (audio.parent / "original.json").write_text(
+                    json.dumps(export_original_score(doc), ensure_ascii=False, allow_nan=False), encoding="utf-8"
+                )
+                update(status="done", stage="done", progress=100, job_id=audio.parent.name,
+                       audio_url=url + "/audio", result_url=url + "/result", original_url=url + "/original",
+                       message="器乐版回扒完成，已保留原谱" if mode == "instrumental" else "原曲扒谱完成，已保留原谱")
+                return
             update(stage="adapt", progress=94, job_id=audio.parent.name, audio_url=url + "/audio",
                    message="正在按旋律轮廓适配八音地砖")
             arranged = arrange_lead_sheet(doc, style="star_tile", gait=gait, tile_mode="protect", transpose="auto")
@@ -173,7 +184,8 @@ def tile_pipeline_router(base, jobs, engine, yue, save_job, local_origins):
             if not payload["notes"]:
                 raise RuntimeError("没有可导入的音符，请尝试其他片段。")
             (jobs / task / "tiles.json").write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
-            update(status="done", stage="done", progress=100, tile_url=url + "/result", message="八音编配完成")
+            update(status="done", stage="done", progress=100, tile_url=url + "/result",
+                   result_url=url + "/result", original_url=url + "/original", message="八音编配完成")
         except Exception as exc:
             logging.exception("Tile pipeline failed")
             detail = str(exc) if isinstance(exc, RuntimeError) else "请查看本地任务日志。"
@@ -188,6 +200,7 @@ def tile_pipeline_router(base, jobs, engine, yue, save_job, local_origins):
     @router.post("", status_code=202)
     def submit(request: Request, file: UploadFile | None = File(None), material_key: str = Form(""),
                mode: Literal["instrumental", "direct"] = Form("instrumental"),
+               output: Literal["original", "tiles"] | None = Form(None),
                style_prompt: str = Form("", max_length=1000), gait: Gait = Form("run"),
                seed: int = Form(42, ge=0, lt=2**63), title: str = Form("", max_length=250)):
         origin = request.headers.get("origin")
@@ -221,11 +234,14 @@ def tile_pipeline_router(base, jobs, engine, yue, save_job, local_origins):
                     shutil.copyfileobj(file.file, out)
             else:
                 shutil.copyfile(path, audio)
-            initial = dict(id=task, mode=mode, status="queued", stage="queued", progress=0, message="已提交",
-                           error=None, source_job_id=None, job_id=None, audio_url=None, tile_url=None)
+            output = output or ("original" if mode == "instrumental" else "tiles")
+            initial = dict(id=task, mode=mode, output=output, status="queued", stage="queued", progress=0,
+                           message="已提交", error=None, source_job_id=None, job_id=None, audio_url=None,
+                           tile_url=None, result_url=None, original_url=None)
             update(**initial)
             threading.Thread(target=run, daemon=True,
-                             args=(audio, title.strip() or path.stem, mode, style_prompt.strip(), gait, seed)).start()
+                             args=(audio, title.strip() or path.stem, mode, style_prompt.strip(), gait, seed,
+                                   output)).start()
             return initial
         except Exception:
             with state_lock:
@@ -249,6 +265,11 @@ def tile_pipeline_router(base, jobs, engine, yue, save_job, local_origins):
                     state.update(status="error", message="任务中断", error="本地服务已重启，请重新提交。")
         if state["status"] == "running" and state["stage"] in {"transcribe", "render", "retranscribe"}:
             _progress(state, jobs / (state["job_id"] or task))
+        # Completed jobs created before the output selector always produced tiles.
+        state.setdefault("output", "tiles")
+        if state["status"] == "done":
+            state.setdefault("result_url", f"{PREFIX}/{task}/result")
+            state.setdefault("original_url", f"{PREFIX}/{task}/original")
         return state
 
     @router.get("/{task}/audio")
@@ -262,10 +283,43 @@ def tile_pipeline_router(base, jobs, engine, yue, save_job, local_origins):
             raise HTTPException(404, "未找到试听音频。")
         return FileResponse(audio)
 
+    @router.get("/{task}/original")
+    def original(task: str):
+        state = read(task)
+        if state["status"] != "done":
+            raise HTTPException(409, "扒谱尚未完成。")
+        job = state.get("job_id") or ""
+        if not re.fullmatch("[a-f0-9]{12}", job):
+            raise HTTPException(404, "找不到最终扒谱任务。")
+        if state.get("mode") == "instrumental":
+            if job in (task, state.get("source_job_id")):
+                raise HTTPException(409, "缺少器乐版回扒结果。")
+        elif state.get("mode") != "direct" or job != task:
+            raise HTTPException(409, "无法确认最终扒谱任务。")
+        folder = jobs / job
+        raw = folder / "original.json"
+        if raw.is_file():
+            return FileResponse(raw, media_type="application/json")
+        # Legacy jobs have only doc.json in the final transcription directory.
+        # Do not fall back to the source job or re-run transcription.
+        doc_path = folder / "doc.json"
+        if not doc_path.is_file():
+            raise HTTPException(404, "找不到最终扒谱文件。")
+        try:
+            doc = LeadSheetDoc.from_dict(json.loads(doc_path.read_text(encoding="utf-8")))
+        except (OSError, KeyError, TypeError, ValueError) as exc:
+            raise HTTPException(422, "无法读取已有的扒谱文件。") from exc
+        if doc.source_kind != "sheetsage2" or not (doc.vocal_notes or doc.inst_notes):
+            raise HTTPException(422, "没有可用的 SheetSage2 原谱。")
+        return export_original_score(doc)
+
     @router.get("/{task}/result")
     def result(task: str):
-        if read(task)["status"] != "done":
+        state = read(task)
+        if state["status"] != "done":
             raise HTTPException(409, "编配尚未完成。")
+        if state["output"] == "original":
+            return original(task)
         return FileResponse(jobs / task / "tiles.json", media_type="application/json")
 
     return router

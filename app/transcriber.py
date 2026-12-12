@@ -65,7 +65,8 @@ class EngineManager:
         return importlib.util.find_spec(name) is not None
 
     def _model_path(self) -> str:
-        return self.config_store.get().sheetsage2_model_path.strip() or "m-a-p/SheetSage2"
+        return (os.getenv("TILE_SHEET_DIR", "").strip()
+                or self.config_store.get().sheetsage2_model_path.strip() or "m-a-p/SheetSage2")
 
     def _local_runner(self) -> tuple[Path, Path] | None:
         """Use an explicitly configured, isolated CUDA environment with local MERT weights."""
@@ -74,12 +75,14 @@ class EngineManager:
         if not folder or cfg.sheetsage2_device not in ("auto", "cuda") or cfg.sheetsage2_dtype not in ("auto", "bf16"):
             return None
         root = (self.root_dir / folder).resolve()
-        if (self.root_dir / self._model_path()).resolve() != root / "models/sheet":
+        sheet = Path(os.getenv("TILE_SHEET_DIR") or root / "models/sheet").resolve()
+        mert = Path(os.getenv("TILE_MERT_DIR") or root / "models/mert").resolve()
+        if (self.root_dir / self._model_path()).resolve() != sheet:
             return None
         python = root / ".venv" / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
         script = root / "run_transcribe.py"
-        if all(p.is_file() for p in (python, script, root / "models/sheet/model.safetensors",
-                                     root / "models/mert/model.safetensors")):
+        if all(p.is_file() for p in (python, script, sheet / "model.safetensors",
+                                     mert / "model.safetensors")):
             return python, script
         return None
 

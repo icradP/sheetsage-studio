@@ -548,6 +548,31 @@ def export_down_midi(arranged: ArrangedScore, variant: str) -> bytes:
     return export_dual_track_midi(replace(arranged,notes=line))
 
 
+def export_original_score(doc: LeadSheetDoc) -> dict[str, Any]:
+    """Return the transcription at native pitch and timing, before any arrangement.
+
+    Take values directly from the score. LeadSheetDoc.to_dict() rounds durations
+    for its UI, and the eight-note exporter additionally changes the notes.
+    """
+    notes = [
+        {"midi": n.midi, "beat": n.beat, "length": n.duration, "hand": hand}
+        for track, hand in ((doc.vocal_notes, 0), (doc.inst_notes, int(bool(doc.vocal_notes))))
+        for n in track
+    ]
+    notes.sort(key=lambda n: (n["beat"], n["hand"]))
+    return {
+        "schema": "studio-score/v1",
+        "title": doc.title,
+        "bpm": doc.bpm,
+        "measures": [
+            {"bar": bar.bar, "label": str(bar.bar), "beat": bar.start_beat, "end": bar.end_beat}
+            for bar in doc.bars
+        ],
+        "notes": notes,
+        "labels": ["主旋律", "器乐"] if doc.vocal_notes else ["器乐旋律", "伴奏"],
+    }
+
+
 def export_star_tile_payload(doc: LeadSheetDoc, arranged: ArrangedScore) -> dict[str, Any]:
     """Generate Jianpu + Chord Track + Dual-track notes directly usable by music-tile-studio."""
     _, tonic_pc, mode = parse_key_string(arranged.key)

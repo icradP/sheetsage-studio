@@ -114,7 +114,7 @@ def cached_review(notes, path, bars, bpm, shift, options, *, run=False, busy=Fal
         raise ReviewError("未找到本次乐谱的复核结果，请在编配页重新应用 YuE2 复核。")
     repo = Path(os.getenv("TILE_YUE2_ROOT", ROOT.parent / "yue2"))
     python = repo / (".venv/Scripts/python.exe" if os.name=="nt" else ".venv/bin/python")
-    if not python.is_file() or not (repo/"models/mot").is_dir():
+    if not python.is_file() or not Path(os.getenv("YUE2_TILES_MODEL") or repo/"models/mot").is_dir():
         raise ReviewError("未找到本地 YuE2 环境或模型，可先使用通用程序移调。")
     if busy or not LOCK.acquire(blocking=False):
         raise ReviewError("YuE2 正忙，请稍后再试或使用通用程序移调。")
@@ -146,7 +146,8 @@ def score(job):
     bpm = job['bpm']
     results = {}
     with torch.inference_mode(), YuE2Pipeline.from_pretrained(
-            str(Path.cwd()/"models/mot"), vae=str(Path.cwd()/"models/vae"),
+            os.getenv("YUE2_TILES_MODEL") or str(Path.cwd()/"models/mot"),
+            vae=os.getenv("YUE2_TILES_VAE") or str(Path.cwd()/"models/vae"),
             local_files_only=True, backend="torch", device="cuda", memory_budget_gib=16) as pipe:
         tok, model = pipe.tokenizer, pipe._load_model()
         pitches = [tok.encode(c) for c in "CDEFGABc"]

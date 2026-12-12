@@ -1184,7 +1184,8 @@ function bindEvents() {
   el('openTiles').onclick = () => {
     if (!state.jobId || !state.arranged) return;
     const query = new URLSearchParams({sheet:state.jobId, ...state.settings});
-    window.open('http://127.0.0.1:4173/?' + query, '_blank', 'noopener,noreferrer');
+    const editorPort = 4183;
+    window.open('http://127.0.0.1:' + editorPort + '/?' + query, '_blank', 'noopener,noreferrer');
   };
   document.querySelectorAll('[data-export]').forEach(btn => {
     btn.addEventListener('click', () => {
